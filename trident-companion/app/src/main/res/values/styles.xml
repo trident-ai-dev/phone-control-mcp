@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="TridentTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/trident_background</item>
+        <item name="android:statusBarColor">@color/trident_background</item>
+        <item name="android:navigationBarColor">@color/trident_background</item>
+        <item name="android:navigationBarDividerColor">@color/trident_background</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:colorAccent">@color/trident_gold</item>
+        <item name="android:colorControlActivated">@color/trident_gold</item>
+        <item name="android:colorControlHighlight">#33C39A50</item>
+        <item name="android:colorButtonNormal">@color/trident_surface_alt</item>
+        <item name="android:textColorPrimary">@color/trident_text_primary</item>
+        <item name="android:textColorSecondary">@color/trident_text_secondary</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+</resources>

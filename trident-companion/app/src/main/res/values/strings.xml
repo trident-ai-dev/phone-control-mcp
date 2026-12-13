@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_description">Trident reads the active Android UI hierarchy and performs requested UI actions.</string>
+    <string name="device_admin_description">Optional Trident screen-lock permission only. It does not request password reset or device wipe privileges.</string>
+</resources>

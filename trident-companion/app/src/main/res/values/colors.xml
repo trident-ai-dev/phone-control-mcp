@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#070707</color>
+    <color name="trident_background">#070707</color>
+    <color name="trident_surface">#11100E</color>
+    <color name="trident_surface_alt">#191510</color>
+    <color name="trident_gold">#C39A50</color>
+    <color name="trident_gold_bright">#E7CA8A</color>
+    <color name="trident_text_primary">#F3EFE7</color>
+    <color name="trident_text_secondary">#C4BDB0</color>
+    <color name="trident_text_muted">#8F8779</color>
+</resources>

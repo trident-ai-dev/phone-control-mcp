@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# Trident ADB Smart: auto-reconnect this phone's already-paired local Wireless ADB.
+# Native pairing is still required once; this does not bypass Android pairing.
+set -u
+REAL_ADB="$PREFIX/bin/adb"
+STATE="$HOME/.adb-smart-endpoint"
+LOG="$HOME/.adb-smart.log"
+BRIDGE="http://127.0.0.1:18765"
+PKG="dev.trident.adbsmart"
+MODEL="${TRIDENT_ADB_MODEL:-}"
+
+log() { printf '[adb-smart] %s\n' "$*" >&2; printf '%s %s\n' "$(date '+%F %T' 2>/dev/null || echo now)" "$*" >> "$LOG" 2>/dev/null || true; }
+# Local Trident bridge: loopback-only, no token or manual pairing.
+bridge_curl() { local timeout_seconds="$1" url="$2"; curl --noproxy '*' -fsS --connect-timeout 0.3 --max-time "$timeout_seconds" "$url"; }
+valid_endpoint() { local value="${1:-}" host port; [[ "$value" =~ ^([A-Za-z0-9_.:-]+):([0-9]{1,5})$ ]] || return 1; host="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[2]}"; [[ "$host" != *'..'* ]] || return 1; (( 10#$port >= 1 && 10#$port <= 65535 )); }
+save_endpoint() { local value="$1" temp="$STATE.tmp.$$"; valid_endpoint "$value" || return 1; umask 077; printf '%s\n' "$value" > "$temp" && mv -f "$temp" "$STATE"; }
+connected_endpoint() { "$REAL_ADB" devices -l 2>/dev/null | awk -v model="$MODEL" '$2=="device" && (model=="" || index($0,model)>0) { print $1; exit }'; }
+
+try_connect() {
+  local ep="$1" line result
+  valid_endpoint "$ep" || return 1
+  result=$(timeout 4 "$REAL_ADB" connect "$ep" 2>&1 || true)
+  line=$("$REAL_ADB" devices -l 2>/dev/null | awk -v e="$ep" -v m="$MODEL" '$1==e && $2=="device" && (m=="" || index($0,m)>0) {print;exit}')
+  if [ -n "$line" ]; then
+    save_endpoint "$ep"
+    return 0
+  fi
+  case "$result" in
+    *"failed to connect"*|*"Connection refused"*|*"No route to host"*)
+      log "ADB transport not ready at $ep: $result" ;;
+  esac
+  "$REAL_ADB" disconnect "$ep" >/dev/null 2>&1 || true
+  return 1
+}
+skip_reconnect() {
+  [ "$#" -eq 0 ] && return 0
+  local skip_value=0 arg sub=""
+  for arg in "$@"; do
+    if [ "$skip_value" -eq 1 ]; then skip_value=0; continue; fi
+    case "$arg" in
+      -s|-H|-P|-L) skip_value=1 ;;
+      -d|-e|-a|-l) ;;
+      -*) ;;
+      *) sub="$arg"; break ;;
+    esac
+  done
+  case "$sub" in
+    pair|connect|disconnect|kill-server|start-server|server-status|mdns|version|--version|help) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+native_discovery() {
+  local rows ep
+  rows=$("$REAL_ADB" mdns services 2>/dev/null || true)
+  while IFS= read -r ep; do
+    [ -n "$ep" ] || continue
+    try_connect "$ep" && return 0
+  done < <(printf '%s\n' "$rows" | awk '/_adb-tls-connect/ {print $NF}')
+  return 1
+}
+discover_with_android_helper() {
+  local ep i
+  ep=$(bridge_curl 0.35 "$BRIDGE/endpoint" 2>/dev/null | tr -d '\r\n' || true)
+  if try_connect "$ep"; then return 0; fi
+
+  # Start/keep the Trident service without needlessly cycling Wireless debugging.
+  # A foreground-service start from Termux can be denied while Termux is backgrounded.
+  # In that case, opening the companion activity lets it start its own foreground service.
+  am startservice -n "$PKG/.LinkService" >/dev/null 2>&1 || true
+  for i in $(seq 1 18); do
+    ep=$(bridge_curl 0.5 "$BRIDGE/endpoint" 2>/dev/null | tr -d '\r\n' || true)
+    if try_connect "$ep"; then return 0; fi
+    sleep 0.4
+  done
+
+  log "LinkService is not responding; opening Trident to restore its foreground service."
+  am start -n "$PKG/.MainActivity" >/dev/null 2>&1 || true
+  for i in $(seq 1 60); do
+    ep=$(bridge_curl 0.5 "$BRIDGE/endpoint" 2>/dev/null | tr -d '\r\n' || true)
+    if try_connect "$ep"; then return 0; fi
+    sleep 0.4
+  done
+  return 1
+}
+scan_local_fallback() {
+  local ports p
+  log "Native discovery did not return a port; trying local-port fallback."
+  ports=$(python - <<'PY'
+import socket, select, errno
+low, high, batch = 32768, 61000, 512
+found=[]
+for base in range(low, high+1, batch):
+    pending=[]
+    for port in range(base, min(base+batch, high+1)):
+        s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.setblocking(False)
+        try: rc=s.connect_ex(('127.0.0.1', port))
+        except OSError: s.close(); continue
+        if rc==0: found.append(port); s.close()
+        elif rc in (errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY, errno.EINTR): pending.append((s,port))
+        else: s.close()
+    if pending:
+        try:
+            _, writable, exceptional=select.select([], [s for s,p in pending], [s for s,p in pending], .025)
+            writable_ids=set(id(x) for x in writable)
+            bad_ids=set(id(x) for x in exceptional)
+            for s,p in pending:
+                try:
+                    if id(s) in writable_ids and id(s) not in bad_ids and s.getsockopt(socket.SOL_SOCKET,socket.SO_ERROR)==0: found.append(p)
+                except OSError: pass
+                s.close()
+        except Exception:
+            for s,p in pending:
+                try:s.close()
+                except:pass
+print(' '.join(str(p) for p in sorted(set(found))))
+PY
+)
+  for p in $ports; do
+    if try_connect "127.0.0.1:$p"; then log "Recovered ADB at 127.0.0.1:$p"; return 0; fi
+  done
+  return 1
+}
+ensure_helper_service() {
+  local status
+  status=$(bridge_curl 0.5 "$BRIDGE/status" 2>/dev/null || true)
+  if printf '%s' "$status" | grep -q '"serviceRunning":true'       && printf '%s' "$status" | grep -q '"wirelessDebugging":true'       && printf '%s' "$status" | grep -q '"endpointReachable":true'; then
+    return 0
+  fi
+  log "Trident hybrid bridge is not fully ready; requesting service recovery."
+  discover_with_android_helper
+}
+
+ensure_connected() {
+  local ep
+  # The ADB transport can remain connected even after the companion service stops.
+  # Verify both layers so the accessibility HTTP bridge is restored as well.
+  ensure_helper_service || true
+
+  while IFS= read -r device_line; do
+    ep="${device_line%% *}"
+    remainder="${device_line#* }"
+    state="${remainder%% *}"
+    if [ "$state" = "offline" ]; then
+      if [ -n "$MODEL" ] && [[ "$device_line" == *"$MODEL"* ]]; then
+        "$REAL_ADB" disconnect "$ep" >/dev/null 2>&1 || true
+      elif [[ "$ep" == 127.0.0.1:* || "$ep" == localhost:* ]]; then
+        "$REAL_ADB" disconnect "$ep" >/dev/null 2>&1 || true
+      fi
+    fi
+  done < <("$REAL_ADB" devices -l 2>/dev/null | tail -n +2)
+
+  ep=$(connected_endpoint)
+  if [ -n "$ep" ]; then
+    save_endpoint "$ep"
+    return 0
+  fi
+
+
+  ep=""
+  [ -f "$STATE" ] && ep=$(head -n 1 "$STATE" 2>/dev/null || true)
+  if [ -n "$ep" ] && try_connect "$ep"; then return 0; fi
+  if native_discovery; then return 0; fi
+  if discover_with_android_helper; then
+    log "Reconnected to this phone automatically."
+    return 0
+  fi
+  if scan_local_fallback; then return 0; fi
+
+  local status
+  status=$(bridge_curl 0.4 "$BRIDGE/status" 2>/dev/null || true)
+  [ -n "$status" ] || status="unavailable"
+  log "Reconnect failed. Helper status: $status. Check Wi-Fi and Wireless debugging."
+  return 1
+}
+
+if ! skip_reconnect "$@"; then
+  ensure_connected || true
+fi
+exec "$REAL_ADB" "$@"

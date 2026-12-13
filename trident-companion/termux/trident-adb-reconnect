@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -u
+
+BRIDGE="http://127.0.0.1:18765"
+MODEL="${TRIDENT_ADB_MODEL:-}"
+WRAPPER="$HOME/bin/adb"
+
+RESULT=$("$WRAPPER" devices -l 2>&1 || true)
+LINE=$(printf '%s\n' "$RESULT" | awk -v model="$MODEL" '$2 == "device" && (model == "" || index($0, model) > 0) { print; exit }')
+
+if [ -n "$LINE" ]; then
+    ENDPOINT=$(printf '%s\n' "$LINE" | awk '{ print $1 }')
+    CONNECTED=true
+    MESSAGE="Connected"
+else
+    ENDPOINT=""
+    CONNECTED=false
+    MESSAGE="Termux ADB did not list this phone as online"
+fi
+
+PAYLOAD=$(printf '{"connected":%s,"endpoint":"%s","message":"%s"}' \
+    "$CONNECTED" "$ENDPOINT" "$MESSAGE")
+curl --noproxy '*' -fsS --connect-timeout 0.3 --max-time 1 \
+    -X POST -H 'Content-Type: application/json' \
+    --data "$PAYLOAD" "$BRIDGE/adb-client-status" >/dev/null 2>&1 || exit 2
+
+printf '%s\n' "$PAYLOAD"
+[ "$CONNECTED" = true ]

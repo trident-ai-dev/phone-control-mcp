@@ -207,8 +207,8 @@ test("withScreenshot zeros the screenshot buffer when the vision callback reject
   let reference;
   await assert.rejects(client.withScreenshot(async observation => {
     reference = observation.screenshot.buffer;
-    throw new Error("simulated NVIDIA 503");
-  }), /simulated NVIDIA 503/);
+    throw new Error("simulated provider 503");
+  }), /simulated provider 503/);
   assert.ok(reference.every(byte => byte === 0));
 });
 

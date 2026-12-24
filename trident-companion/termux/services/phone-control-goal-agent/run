@@ -1,0 +1,12 @@
+#!/usr/bin/env sh
+export PATH="${PREFIX:-/data/data/com.termux/files/usr}/bin:/system/bin:/system/xbin"
+ROOT="${PHONE_CONTROL_MCP_ROOT:-$HOME/phone-control-mcp}"
+EFFORT_CONFIG="$HOME/.config/phone-control-mcp/goal-agent.env"
+if [ -r "$EFFORT_CONFIG" ]; then
+  . "$EFFORT_CONFIG"
+fi
+if [ -z "$PHONE_CONTROL_GOAL_REASONING_EFFORT" ]; then
+  export PHONE_CONTROL_GOAL_REASONING_EFFORT=max
+fi
+export PHONE_CONTROL_GOAL_REASONING_EFFORT
+exec node "$ROOT/src/runtime/goal-daemon.mjs"

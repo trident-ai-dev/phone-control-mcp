@@ -1,2 +1,3 @@
 #!/usr/bin/env sh
-exec node "$HOME/.local/bin/trident-adb-control-server.js" >> "$HOME/.trident-adb-control.log" 2>&1
+export PATH="${PREFIX:-/data/data/com.termux/files/usr}/bin:/system/bin:/system/xbin"
+exec node "$HOME/.local/bin/trident-adb-control-server.js"

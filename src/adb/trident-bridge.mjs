@@ -22,53 +22,6 @@ function finiteNumber(value, name) {
   return value;
 }
 
-function compactLearningTree(tree, preferredPath = null, limit = 64) {
-  if (tree === null || tree === undefined) return null;
-  const sourceNodes = Array.isArray(tree?.nodes) ? tree.nodes : [];
-  let selected = sourceNodes.slice(0, limit);
-  const hasPreferred = Array.isArray(preferredPath) && selected.some(node =>
-    Array.isArray(node?.path) && node.path.length === preferredPath.length
-      && node.path.every((part, index) => part === preferredPath[index]));
-  if (Array.isArray(preferredPath) && !hasPreferred) {
-    const preferred = sourceNodes.find(node => Array.isArray(node?.path)
-      && node.path.length === preferredPath.length
-      && node.path.every((part, index) => part === preferredPath[index]));
-    if (preferred) selected = [...selected.slice(0, limit - 1), preferred];
-  }
-  return {
-    packageName: String(tree?.packageName || "").slice(0, 120),
-    source: String(tree?.hierarchySource || "trident-accessibility").slice(0, 40),
-    nodes: selected.map(node => {
-      const compact = {
-        path: Array.isArray(node?.path) ? node.path.slice(0, 32) : [],
-        packageName: String(node?.packageName || tree?.packageName || "").slice(0, 100),
-        className: String(node?.className || "").slice(0, 48),
-        resourceId: String(node?.resourceId || "").slice(0, 72),
-        text: String(node?.text || "").slice(0, 80),
-        contentDescription: String(node?.contentDescription || "").slice(0, 80),
-        password: Boolean(node?.password),
-        editable: Boolean(node?.editable),
-        clickable: Boolean(node?.clickable),
-        longClickable: Boolean(node?.longClickable),
-        scrollable: Boolean(node?.scrollable),
-        focusable: Boolean(node?.focusable),
-        enabled: node?.enabled !== false,
-        visible: node?.visible !== false,
-        selected: Boolean(node?.selected)
-      };
-      const bounds = node?.bounds;
-      if (bounds && ["left", "top", "right", "bottom"].every(key =>
-        Number.isFinite(Number(bounds[key])))) {
-        compact.bounds = {
-          left: Number(bounds.left), top: Number(bounds.top),
-          right: Number(bounds.right), bottom: Number(bounds.bottom)
-        };
-      }
-      return compact;
-    })
-  };
-}
-
 function validateLoopbackUrl(value) {
   let parsed;
   try { parsed = new URL(value); }
@@ -84,10 +37,12 @@ function validateLoopbackUrl(value) {
 
 export class TridentBridgeClient {
   constructor({ baseUrl = process.env.PHONE_CONTROL_TRIDENT_URL || "http://127.0.0.1:18765",
-    fetchImpl = globalThis.fetch, timeoutMs = 4000 } = {}) {
+    fetchImpl = globalThis.fetch, timeoutMs = 4000,
+    sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
     this.baseUrl = validateLoopbackUrl(baseUrl);
     this.fetchImpl = fetchImpl;
     this.timeoutMs = timeoutMs;
+    this.sleep = sleep;
   }
 
   async request(path, { method = "GET", body, timeoutMs = this.timeoutMs } = {}) {
@@ -103,7 +58,8 @@ export class TridentBridgeClient {
         cache: "no-store"
       });
     } catch (error) {
-      throw new PhoneControlError("TRIDENT_BRIDGE_UNAVAILABLE",
+      const timedOut = error?.name === "TimeoutError" || error?.name === "AbortError";
+      throw new PhoneControlError(timedOut ? "TRIDENT_TIMEOUT" : "TRIDENT_BRIDGE_UNAVAILABLE",
         "Cannot reach Trident local bridge: " + error.message, { baseUrl: this.baseUrl, path });
     }
     const text = await response.text();
@@ -120,53 +76,8 @@ export class TridentBridgeClient {
   }
 
   async status() { return this.request("/status"); }
-  async phoneMindStatus() { return this.request("/phonemind/status"); }
-  async phoneMindStart(goal) { return this.request("/phonemind/learning/start", { method: "POST", body: { goal } }); }
-  async phoneMindRecordTransition({ before, action, after = null, actionAccepted = false } = {}) {
-    if (!before || typeof before !== "object" || Array.isArray(before)
-        || !action || typeof action !== "object" || Array.isArray(action)) {
-      throw new PhoneControlError("INVALID_LEARNING_TRANSITION", "A learning transition requires an object before-state and action");
-    }
-    if (typeof actionAccepted !== "boolean") {
-      throw new PhoneControlError("INVALID_LEARNING_TRANSITION", "actionAccepted must be an actual boolean from Trident's action result");
-    }
-
-    // Bound large Trident trees adaptively while retaining the action's target
-    // node in each state. The caller keeps its full source JSON for decisions.
-    let body = null;
-    for (const nodeLimit of [64, 48, 32, 24, 16, 8, 4, 2, 1]) {
-      const candidate = {
-        before: compactLearningTree(before, action.path, nodeLimit),
-        action,
-        after: compactLearningTree(after, action.path, nodeLimit),
-        actionAccepted
-      };
-      if (Buffer.byteLength(JSON.stringify(candidate), "utf8") <= 60000) {
-        body = candidate;
-        break;
-      }
-    }
-    if (!body) {
-      throw new PhoneControlError("LEARNING_TRANSITION_TOO_LARGE", "The transition exceeds the local bridge limit even after compacting to one node per state");
-    }
-    return this.request("/phonemind/learning/transition", { method: "POST", body });
-  }
-  async phoneMindFeedback(outcome, note) { return this.request("/phonemind/learning/feedback", { method: "POST", body: { outcome, ...(note ? { note } : {}) } }); }
-  async phoneMindReview() { return this.request("/phonemind/learning/review"); }
-  async phoneMindCorrect(taskId, transitionIndex, correctedAction, reason) {
-    return this.request("/phonemind/learning/correct", { method: "POST", body: {
-      taskId, transitionIndex, correctedAction, ...(reason ? { reason } : {})
-    } });
-  }
-  async phoneMindTrain() { return this.request("/phonemind/train", { method: "POST", body: {}, timeoutMs: Math.max(this.timeoutMs, 120000) }); }
-  async phoneMindDecide(goal) { return this.request("/phonemind/decide", { method: "POST", body: { goal } }); }
-  async phoneMindAutoTraining(enabled) {
-    if (typeof enabled !== "boolean") {
-      throw new PhoneControlError("INVALID_AUTO_TRAINING_STATE", "PhoneMind auto-training state must be an actual boolean");
-    }
-    return this.request("/phonemind/auto", { method: "POST", body: { enabled } });
-  }
-  async captureScreenshot() {
+  async notifications() { return this.request("/notifications"); }
+  async captureScreenshot({ retryIntervalError = true } = {}) {
     if (typeof this.fetchImpl !== "function") {
       throw new PhoneControlError("FETCH_UNAVAILABLE", "Node.js fetch() is unavailable");
     }
@@ -187,6 +98,14 @@ export class TridentBridgeClient {
       const text = await response.text();
       let data = {};
       try { data = text ? JSON.parse(text) : {}; } catch { /* Keep the status code. */ }
+      // Android requires at least 333 ms between Accessibility takeScreenshot calls.
+      // A fast caller can hit framework error code 3 even when the UI is otherwise ready.
+      // Retry once after a short gap; the normal successful capture path has no added delay.
+      if (retryIntervalError && data.error === "IllegalStateException"
+          && /screenshot failed \(code 3\)/i.test(String(data.message || ""))) {
+        await this.sleep(360);
+        return this.captureScreenshot({ retryIntervalError: false });
+      }
       throw new PhoneControlError(data.error || "TRIDENT_SCREENSHOT_UNAVAILABLE",
         data.message || data.error || ("Trident screenshot request failed with HTTP " + response.status),
         { status: response.status, response: data });
@@ -229,6 +148,75 @@ export class TridentBridgeClient {
     return tree;
   }
 
+  async observe({ mode = "fast" } = {}) {
+    if (mode !== "fast" && mode !== "full") {
+      throw new PhoneControlError("INVALID_SNAPSHOT_MODE", "Snapshot mode must be fast or full");
+    }
+    let response;
+    try {
+      response = await this.request("/accessibility/observation?mode=" + mode, {
+        timeoutMs: Math.max(this.timeoutMs, 7000)
+      });
+    } catch (error) {
+      if (error?.details?.status === 404 || error?.code === "NOT_FOUND") {
+        throw new PhoneControlError("TRIDENT_OBSERVATION_UNSUPPORTED",
+          "This Trident version does not support paired observations", { status: 404 });
+      }
+      throw error;
+    }
+    if (response?.ok !== true || typeof response.consistent !== "boolean"
+        || !response.tree || !Array.isArray(response.tree.nodes)
+        || typeof response.screenshotBase64 !== "string") {
+      throw new PhoneControlError("TRIDENT_INVALID_OBSERVATION",
+        "Trident did not return a valid paired screen observation");
+    }
+    const encoded = response.screenshotBase64;
+    if (!encoded || encoded.length > 16 * 1024 * 1024
+        || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) {
+      throw new PhoneControlError("TRIDENT_INVALID_SCREENSHOT",
+        "Trident returned an invalid paired screenshot");
+    }
+    const bytes = Buffer.from(encoded, "base64");
+    if (bytes.length < 4 || bytes.length > 12 * 1024 * 1024
+        || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
+      bytes.fill(0);
+      throw new PhoneControlError("TRIDENT_INVALID_SCREENSHOT",
+        "Trident returned an invalid or oversized paired JPEG screenshot");
+    }
+    return {
+      consistent: response.consistent === true,
+      eventEpoch: String(response.eventEpoch || response.tree.eventEpoch || ""),
+      sequence: Number(response.sequence ?? response.tree.lastEventSequence) || 0,
+      tree: response.tree,
+      capturedAt: response.tree.capturedAt || new Date().toISOString(),
+      device: { serial: null, state: "device", model: "Android", product: null,
+        device: null, details: "Trident paired Accessibility observation" },
+      screenshot: { buffer: bytes, mimeType: "image/jpeg", byteLength: bytes.length }
+    };
+  }
+
+  async accessibilityEvents({ after = 0, waitMs = 0, limit = 24, eventEpoch } = {}) {
+    const safeAfter = Math.max(0, Math.floor(Number(after) || 0));
+    const safeWait = Math.max(0, Math.min(2200, Math.floor(Number(waitMs) || 0)));
+    const safeLimit = Math.max(1, Math.min(32, Math.floor(Number(limit) || 24)));
+    const epoch = typeof eventEpoch === "string" && eventEpoch ? "&eventEpoch=" + encodeURIComponent(eventEpoch) : "";
+    const result = await this.request("/accessibility/events?after=" + safeAfter
+      + "&waitMs=" + safeWait + "&limit=" + safeLimit + epoch,
+      { timeoutMs: Math.max(this.timeoutMs, safeWait + 700) });
+    if (result.ok !== true || !Array.isArray(result.events)) {
+      throw new PhoneControlError("TRIDENT_INVALID_EVENTS", "Trident Accessibility returned an invalid event response");
+    }
+    return result;
+  }
+
+  async setGoalWakeLock(enabled) {
+    const result = await this.request("/goal/wake-lock?enabled=" + (enabled ? "true" : "false"));
+    if (result.ok !== true || result.enabled !== Boolean(enabled) || result.held !== Boolean(enabled)) {
+      throw new PhoneControlError("TRIDENT_WAKE_LOCK_FAILED", "Trident did not confirm the requested goal wake-lock state");
+    }
+    return result;
+  }
+
   validateAppApi(input = {}) {
     const action = typeof input.action === "string" ? input.action : "";
     const packageName = typeof input.packageName === "string" ? input.packageName : "";
@@ -249,51 +237,73 @@ export class TridentBridgeClient {
   async launchAppApi(input) { return this.request("/apps/launch", { method: "POST", body: this.validateAppApi(input) }); }
 
   validateAction(input = {}) {
-    const action = String(input.action || "").trim().toLowerCase();
-    if (!NODE_ACTIONS.has(action) && !GLOBAL_ACTIONS.has(action) && !["tap", "hold", "swipe"].includes(action)) {
-      throw new PhoneControlError("INVALID_ACTION", "Unsupported Trident action: " + (action || "(empty)"));
-    }
+    const original = input && typeof input === "object" && !Array.isArray(input) ? input : {};
+    const requested = String(original.action || original.type || original.name || "").trim().toLowerCase().replace(/[\s-]+/g, "_").slice(0, 80);
+    const aliases = {
+      press_back: "back", go_back: "back", navigate_back: "back",
+      press_home: "home", go_home: "home", open_recents: "recents",
+      open_notifications: "notifications", open_quick_settings: "quick_settings",
+      long_press: "long_click", longclick: "long_click", tap_at: "tap",
+      type_text: "set_text", enter_text: "set_text", input_text: "set_text",
+      swipe_up: "swipe", scroll_up: "swipe", swipe_down: "swipe", scroll_down: "swipe",
+      swipe_left: "swipe", scroll_left: "swipe", swipe_right: "swipe", scroll_right: "swipe"
+    };
+    const action = aliases[requested] || requested;
     const payload = { action };
+    const finite = value => {
+      if (value === undefined || value === null || value === "") return undefined;
+      const number = Number(value);
+      return Number.isFinite(number) ? number : undefined;
+    };
+    const first = (...values) => values.find(value => value !== undefined && value !== null && value !== "");
+    const nested = (parent, key) => parent && typeof parent === "object" ? parent[key] : undefined;
+
     if (NODE_ACTIONS.has(action)) {
-      if (!Array.isArray(input.path) || input.path.length > 32
-          || !input.path.every(index => Number.isInteger(index) && index >= 0 && index <= 100)) {
-        throw new PhoneControlError("INVALID_ACTION", "Node actions require a fresh UI path containing 0–32 non-negative child indexes");
-      }
-      payload.path = input.path;
+      if (original.path !== undefined) payload.path = Array.isArray(original.path)
+        ? original.path.slice(0, 33) : original.path;
+      if (original.expect && typeof original.expect === "object") payload.expect = original.expect;
     }
     if (action === "set_text") {
-      if (typeof input.text !== "string" || input.text.length > 10000) {
-        throw new PhoneControlError("INVALID_ACTION", "set_text requires text of at most 10,000 characters");
-      }
-      payload.text = input.text;
-    }
-    if (input.recordLearning !== undefined) {
-      if (typeof input.recordLearning !== "boolean") {
-        throw new PhoneControlError("INVALID_ACTION", "recordLearning must be a boolean");
-      }
-      payload.recordLearning = input.recordLearning;
+      const text = first(original.text, original.value, "");
+      payload.text = (typeof text === "string" ? text : String(text)).slice(0, 20000);
     }
     if (action === "tap" || action === "hold") {
-      payload.x = finiteNumber(input.x, "x"); payload.y = finiteNumber(input.y, "y");
+      if (typeof original.coordinateSpace === "string" && original.coordinateSpace.trim()) {
+        payload.coordinateSpace = original.coordinateSpace.trim().slice(0, 40);
+      }
+      if (original.normalized === true) payload.normalized = true;
+      const point = original.point || original.coordinates || {};
+      const x = finite(first(original.x, original.tapX, original.centerX, nested(point, "x")));
+      const y = finite(first(original.y, original.tapY, original.centerY, nested(point, "y")));
+      if (x !== undefined) payload.x = x;
+      if (y !== undefined) payload.y = y;
     }
     if (action === "swipe") {
-      payload.x1 = finiteNumber(input.x1, "x1"); payload.y1 = finiteNumber(input.y1, "y1");
-      payload.x2 = finiteNumber(input.x2, "x2"); payload.y2 = finiteNumber(input.y2, "y2");
-    }
-    // Retain the source node path for PhoneMind's before/action/after label matching.
-    if (["tap", "hold", "swipe"].includes(action) && input.path !== undefined) {
-      if (!Array.isArray(input.path) || input.path.length > 32
-          || !input.path.every(index => Number.isInteger(index) && index >= 0 && index <= 100)) {
-        throw new PhoneControlError("INVALID_ACTION", "Gesture path must contain 0–32 non-negative child indexes");
+      if (typeof original.coordinateSpace === "string" && original.coordinateSpace.trim()) {
+        payload.coordinateSpace = original.coordinateSpace.trim().slice(0, 40);
       }
-      payload.path = input.path;
+      if (original.normalized === true) payload.normalized = true;
+      const start = original.start || original.from || (Array.isArray(original.points) ? original.points[0] : null);
+      const end = original.end || original.to || (Array.isArray(original.points) ? original.points[1] : null);
+      const x1 = finite(first(original.x1, original.startX, original.fromX, nested(start, "x"), Array.isArray(start) ? start[0] : undefined));
+      const y1 = finite(first(original.y1, original.startY, original.fromY, nested(start, "y"), Array.isArray(start) ? start[1] : undefined));
+      const x2 = finite(first(original.x2, original.endX, original.toX, nested(end, "x"), Array.isArray(end) ? end[0] : undefined));
+      const y2 = finite(first(original.y2, original.endY, original.toY, nested(end, "y"), Array.isArray(end) ? end[1] : undefined));
+      if (x1 !== undefined) payload.x1 = x1;
+      if (y1 !== undefined) payload.y1 = y1;
+      if (x2 !== undefined) payload.x2 = x2;
+      if (y2 !== undefined) payload.y2 = y2;
+      const direction = original.direction || (/(?:swipe|scroll)_(up|down|left|right)$/.exec(requested)?.[1]);
+      if (direction) payload.direction = String(direction).slice(0, 20).toLowerCase();
+    }
+    if (["tap", "hold", "swipe"].includes(action) && original.path !== undefined) {
+      payload.path = Array.isArray(original.path) ? original.path.slice(0, 33) : original.path;
     }
     if (["tap", "hold", "swipe"].includes(action)) {
-      const durationMs = input.durationMs === undefined ? (action === "hold" ? 1000 : 250) : input.durationMs;
-      if (!Number.isInteger(durationMs) || durationMs < 80 || durationMs > 10000) {
-        throw new PhoneControlError("INVALID_ACTION", "durationMs must be an integer from 80 to 10000");
-      }
-      payload.durationMs = durationMs;
+      const duration = finite(original.durationMs);
+      payload.durationMs = duration === undefined
+        ? (action === "hold" ? 1000 : 250)
+        : Math.max(80, Math.min(10000, Math.round(duration)));
     }
     return payload;
   }
@@ -306,6 +316,20 @@ export class TridentBridgeClient {
       result.message || "Android did not accept the accessibility action", result);
     return result;
   }
+}
+
+// An action may move to ADB only if it certainly never reached Trident. Node paths are
+// only valid on the tree that produced them, so they never cross over.
+export function canFallbackAction(error, action, snapshotSource) {
+  if (!["TRIDENT_BRIDGE_UNAVAILABLE", "TRIDENT_SERVICE_UNAVAILABLE", "ACCESSIBILITY_NOT_ENABLED",
+    "TRIDENT_AUTH_UNAVAILABLE"].includes(error?.code)) return false;
+  return !NODE_ACTIONS.has(action) || snapshotSource === "uiautomator-fallback";
+}
+
+export function nodeIdentity(node) {
+  if (!node) return undefined;
+  return { className: node.className || "", resourceId: node.resourceId || "",
+    text: node.text || "", contentDescription: node.contentDescription || "" };
 }
 
 export { NODE_ACTIONS, GLOBAL_ACTIONS, APP_SETTINGS_INTENTS };

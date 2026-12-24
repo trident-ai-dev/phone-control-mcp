@@ -42,12 +42,19 @@ cd ~/phone-control-mcp/trident-companion
 scripts/build.sh
 ```
 
-On first build, the script creates two device-local files outside the Git checkout:
+You can use the published [Trident 3.0.3 APK](../releases/TridentAdbSmart-3.0.3.apk), or build it yourself:
 
-- `$HOME/.config/trident-adb-smart/control-token` — random shared token used only between Trident and its loopback Termux helper.
-- `$HOME/.config/trident-adb-smart/release.jks` and `release.pass` — your Android signing identity and passphrase.
+~~~sh
+cd ~/phone-control-mcp/trident-companion
+scripts/build.sh
+~~~
 
-Back up the signing keystore and its passphrase securely. Never commit or share them. The APK is written to `trident-companion/dist/TridentAdbSmart-VERSION.apk`. Each person's build creates their own token and signing identity.
+The build script creates or reuses only the Android signing identity outside the Git checkout:
+
+- $HOME/.config/trident-adb-smart/release.jks
+- $HOME/.config/trident-adb-smart/release.pass
+
+Back up the signing keystore and passphrase securely. Never commit or share them. The APK is written to trident-companion/dist/TridentAdbSmart-VERSION.apk. The build does not embed a Termux control token or any ChatGPT OAuth credential.
 
 ## 5. Pair ADB and install
 
@@ -59,12 +66,14 @@ Check the connection:
 adb devices -l
 ```
 
-Then install the app and its Termux helpers:
+Then install the app and its Termux helpers. With the published APK:
 
-```sh
-cd ~/phone-control-mcp/trident-companion
-scripts/install.sh
-```
+~~~sh
+cd ~/phone-control-mcp
+bash trident-companion/scripts/install.sh releases/TridentAdbSmart-3.0.3.apk
+~~~
+
+Or, after a local build, run bash scripts/install.sh from trident-companion/. The installer creates a random per-device token at $HOME/.config/trident-adb-smart/control-token, installs the Termux service scripts, and sends that token to Trident through the explicit receiver protected by Android's android.permission.DUMP permission. Trident stores it in app-private SharedPreferences. The shared token is therefore not part of the distributed APK.
 
 If the installer cannot connect, keep Wireless debugging enabled, re-check the current connect port and repeat `adb connect`. You can also install the generated APK through Android's package installer after copying it to a user-visible folder.
 
@@ -72,9 +81,11 @@ If the installer cannot connect, keep Wireless debugging enabled, re-check the c
 
 1. Open Trident and follow its permission dashboard.
 2. Enable Trident under **Settings → Accessibility**. This is required for the primary control path.
-3. Optional: enable Notification access only if you need its connection/status integration. The current app tracks listener connection state and event counts, not notification contents.
-4. Optional: grant exact alarms, battery exemption or other access only when you need the corresponding feature.
-5. To enable Trident's Wireless Debugging toggle, grant `WRITE_SECURE_SETTINGS` after ADB pairing:
+3. Grant notification permission so Android can show the foreground-service notification.
+4. Open Trident's **All files access** entry to grant Android's shared-storage access, if you need Trident to open files across shared storage.
+5. Open **Notification listener** to enable Trident in Android's notification-access settings. This enables the `phone_notifications` MCP tool to read currently active notifications.
+6. Optional: exempt Trident from battery optimization if the OEM aggressively stops its background service.
+7. To enable Trident to switch Wireless debugging, grant `WRITE_SECURE_SETTINGS` after ADB pairing:
 
    ```sh
    adb shell pm grant dev.trident.adbsmart android.permission.WRITE_SECURE_SETTINGS
@@ -82,7 +93,7 @@ If the installer cannot connect, keep Wireless debugging enabled, re-check the c
 
    This grant is optional for ordinary Accessibility control. Android's system pairing confirmation is still required once for an ADB host key.
 
-Device Admin is optional and requests force-lock only; it does not request password reset or device wipe. Review every Android system permission prompt before accepting it.
+All files access and Notification listener are separate Android special-access controls shown in the Trident dashboard. They are optional for basic UI control; Notification listener is required for `phone_notifications`. Trident does not request Device Admin, camera, Bluetooth, accounts or usage-statistics access.
 
 ## 7. Verify Trident
 
@@ -93,7 +104,7 @@ cd ~/phone-control-mcp/trident-companion
 scripts/doctor.sh
 ```
 
-The local bridge should answer at `http://127.0.0.1:18765/status`. If the service helper is not active, install/enable `termux-services` and restart Termux. The bridge must remain loopback-only.
+The local bridge should answer at `http://127.0.0.1:18765/status`; the Termux reconnect listener answers at `http://127.0.0.1:18766/health`. The reconnect service must be started by `sv up trident-adb-control` and the app/Termux token files must match. Both endpoints must remain loopback-only.
 
 ## 8. Connect the MCP server to your assistant
 
@@ -125,26 +136,23 @@ npm run build:vision
 
 If the native preprocessor is not built, image preprocessing can use the FFmpeg fallback when available.
 
-## 10. Optional vision model and API provider
+## 10. Connect OpenAI ChatGPT for screen understanding
 
-Screenshot understanding is optional. The project defaults to NVIDIA NIM + `nvidia/nemotron-3.5-super-vl-120b-a12b`, but users may use any provider that supports the OpenAI-compatible Chat Completions request format with image input.
+Screenshot understanding uses the Codex-compatible ChatGPT-account OAuth flow implemented directly in Node.js. No OpenAI Platform API key, Codex CLI or model download is required.
 
-Add the following values to the MCP host's protected environment or secret manager, then restart the MCP process:
+After restarting the MCP server, call these MCP tools in order:
 
-```text
-PHONE_CONTROL_VISION_PROVIDER=Your provider name
-PHONE_CONTROL_VISION_API_URL=https://provider.example/v1/chat/completions
-PHONE_CONTROL_VISION_MODEL=your-vision-model-id
-PHONE_CONTROL_VISION_API_KEY=your-own-key
-PHONE_CONTROL_VISION_AUTH_HEADER=authorization
-PHONE_CONTROL_VISION_AUTH_SCHEME=Bearer
-```
+1. `phone_chatgpt_connect` — opens Chrome and starts the local OAuth callback.
+2. Complete the Codex sign-in in Chrome and approve the requested OAuth permissions.
+3. `phone_chatgpt_status` — confirm `codexEnabled: true`.
+4. `phone_chatgpt_models` — list models available to your ChatGPT account.
+5. `phone_visual_understanding` — test screenshot interpretation on a non-sensitive screen.
 
-For NVIDIA NIM, the endpoint and model above are already the defaults; supply `PHONE_CONTROL_VISION_API_KEY`. The older `NVIDIA_API_KEY` variable is still accepted when the default NVIDIA endpoint is selected.
+Codex OAuth uses the loopback callback `http://localhost:1455/auth/callback` and falls back to port 1457 when 1455 is occupied. The client advertises Codex compatibility version 0.179.0 by default; this does not install the CLI.
 
-For a local OpenAI-compatible server without API-key authentication, set `PHONE_CONTROL_VISION_AUTH_MODE=none` and use its reachable `/v1/chat/completions` URL. For an API using a custom key header, set `PHONE_CONTROL_VISION_AUTH_HEADER=x-api-key` and `PHONE_CONTROL_VISION_AUTH_SCHEME` to an empty value when the provider expects the raw key.
+To select a particular model, set `PHONE_CONTROL_OPENAI_MODEL` to a model slug returned by `phone_chatgpt_models`, then restart the MCP process. If the selected model does not support image input, choose another vision-capable model from the list.
 
-Optional settings include `PHONE_CONTROL_VISION_STREAM=false`, `PHONE_CONTROL_VISION_TIMEOUT_MS`, `PHONE_CONTROL_VISION_EXTRA_HEADERS_JSON` and `PHONE_CONTROL_VISION_EXTRA_BODY_JSON`. Provider-specific examples, secret-file formats and compatibility notes are in [VISION_PROVIDERS.md](VISION_PROVIDERS.md). Never commit populated `.env` files or real keys. The selected provider receives the screenshot only when `phone_visual_understanding` is called; Accessibility-only phone control works without a vision API.
+The optional native PNG/JPEG preprocessor remains independent of the inference provider. The MCP sends screenshot pixels only when `phone_visual_understanding` is called. The ordinary Accessibility tree and phone-control tools continue to work without visual interpretation. See [VISION_PROVIDERS.md](VISION_PROVIDERS.md) for the OAuth and model-selection details.
 
 ## Safe first test
 

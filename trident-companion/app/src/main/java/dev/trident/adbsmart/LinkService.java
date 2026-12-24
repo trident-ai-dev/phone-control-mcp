@@ -29,32 +29,7 @@ public final class LinkService extends Service {
     private static final String CHANNEL = "adb_link";
     private static final int HTTP_PORT = 18765;
     private static final int TERMUX_CONTROL_PORT = 18766;
-    private static final String TERMUX_CONTROL_TOKEN = LocalBuildConfig.TERMUX_CONTROL_TOKEN;
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private HandlerThread phoneMindThread;
-    private Handler phoneMindHandler;
-    private final AtomicBoolean phoneMindTrainingScheduled = new AtomicBoolean(false);
-    private final Runnable phoneMindTraining = new Runnable() {
-        @Override public void run() {
-            if (shuttingDown) return;
-            PhoneMind mind = BridgeState.phoneMind;
-            if (mind != null && mind.isAutoTrainingEnabled() && mind.hasPendingTraining()
-                    && isPhoneMindTrainingSafe()
-                    && phoneMindTrainingScheduled.compareAndSet(false, true)) {
-                try {
-                    Log.i(TAG, "Starting quiet PhoneMind training batch");
-                    JSONObject result = mind.train();
-                    Log.i(TAG, "PhoneMind training batch: trained=" + result.optBoolean("trained")
-                            + ", reason=" + result.optString("reason", "promoted_or_no_reason"));
-                } catch (Exception error) {
-                    Log.w(TAG, "PhoneMind background training paused", error);
-                } finally {
-                    phoneMindTrainingScheduled.set(false);
-                }
-            }
-            if (phoneMindHandler != null) phoneMindHandler.postDelayed(this, 10 * 60 * 1000L);
-        }
-    };
     private volatile String endpoint = "";
     private volatile String status = "Starting";
     private volatile String lastServiceName = "";
@@ -68,6 +43,8 @@ public final class LinkService extends Service {
     private final AtomicBoolean termuxReconnectDispatched = new AtomicBoolean(false);
     private NsdManager nsd;
     private WifiManager.MulticastLock multicastLock;
+    private final Object goalWakeLockMonitor = new Object();
+    private PowerManager.WakeLock goalWakeLock;
     private NsdManager.DiscoveryListener discoveryListener;
     private final Map<String, NsdManager.ServiceInfoCallback> trackedServiceCallbacks =
             Collections.synchronizedMap(new HashMap<String, NsdManager.ServiceInfoCallback>());
@@ -80,7 +57,7 @@ public final class LinkService extends Service {
     private ServerSocket httpSocket;
     private Thread httpThread;
     private final ThreadPoolExecutor httpWorkers = new ThreadPoolExecutor(
-            2, 4, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<Runnable>(32),
+            6, 6, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<Runnable>(32),
             new ThreadFactory() {
                 private int sequence = 0;
                 @Override public Thread newThread(Runnable task) {
@@ -111,23 +88,24 @@ public final class LinkService extends Service {
                 } else {
                     setEndpointState(endpoint, true);
                     setStatus("Wireless debugging ready: " + endpoint);
+                    if (!BridgeState.adbClientConnected) {
+                        termuxReconnectPending = true;
+                        termuxReconnectDispatched.set(false);
+                        dispatchTermuxAdbReconnect();
+                    }
                 }
             } catch (Exception e) {
                 setStatus("Link maintenance error: " + e.getClass().getSimpleName());
                 Log.w(TAG, status, e);
             }
-            handler.postDelayed(this, 15000);
+            probeTermuxControlListener();
+            handler.postDelayed(this, 60000);
         }
     };
 
     @Override public void onCreate() {
         super.onCreate();
         BridgeState.linkServiceRunning = true;
-        BridgeState.phoneMind = PhoneMind.get(this);
-        phoneMindThread = new HandlerThread("trident-phonemind-trainer");
-        phoneMindThread.start();
-        phoneMindHandler = new Handler(phoneMindThread.getLooper());
-        phoneMindHandler.postDelayed(phoneMindTraining, 45000);
         setStatus("Starting Trident link service");
         clearEndpointState();
         startAsForeground();
@@ -148,6 +126,12 @@ public final class LinkService extends Service {
         boolean fastReconnect = intent != null && intent.getBooleanExtra("fast_reconnect", false);
         boolean forceCycle = intent != null && intent.getBooleanExtra("force_cycle", false);
         canChangeSettings = checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS") == PackageManager.PERMISSION_GRANTED;
+        // Arm the Termux reconnect before endpoint discovery. The discovery callback
+        // can then dispatch immediately instead of waiting for the 60-second maintenance tick.
+        if (!BridgeState.adbClientConnected) {
+            termuxReconnectPending = true;
+            termuxReconnectDispatched.set(false);
+        }
         if (fastReconnect) {
             beginFastReconnect();
         } else if (forceCycle && canChangeSettings && readWirelessDebugging()) {
@@ -163,11 +147,48 @@ public final class LinkService extends Service {
             restartDiscovery();
         }
         handler.removeCallbacks(maintenance);
-        handler.postDelayed(maintenance, 15000);
+        probeTermuxControlListener();
+        handler.postDelayed(maintenance, 60000);
         return START_STICKY;
     }
 
     @Override public IBinder onBind(Intent intent) { return null; }
+
+    private JSONObject setGoalWakeLock(boolean enabled) throws Exception {
+        synchronized (goalWakeLockMonitor) {
+            if (enabled) {
+                if (goalWakeLock == null) {
+                    PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);
+                    if (power == null) throw new IllegalStateException("Power manager is unavailable");
+                    goalWakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Trident:PCMGoal");
+                    goalWakeLock.setReferenceCounted(false);
+                }
+                // Lease expires automatically if PCM disappears. PCM renews
+                // this every minute during a live goal.
+                if (goalWakeLock.isHeld()) goalWakeLock.release();
+                goalWakeLock.acquire(3 * 60 * 1000L);
+            } else if (goalWakeLock != null && goalWakeLock.isHeld()) {
+                goalWakeLock.release();
+            }
+            if (!enabled && goalWakeLock != null && !goalWakeLock.isHeld()) goalWakeLock = null;
+            return new JSONObject()
+                    .put("ok", true)
+                    .put("enabled", enabled)
+                    .put("held", goalWakeLock != null && goalWakeLock.isHeld())
+                    .put("type", "PARTIAL_WAKE_LOCK");
+        }
+    }
+
+    private void releaseGoalWakeLock() {
+        synchronized (goalWakeLockMonitor) {
+            try {
+                if (goalWakeLock != null && goalWakeLock.isHeld()) goalWakeLock.release();
+            } catch (Exception error) {
+                Log.w(TAG, "Could not release goal CPU wake lock", error);
+            }
+            goalWakeLock = null;
+        }
+    }
 
     private void beginFastReconnect() {
         termuxReconnectPending = true;
@@ -202,8 +223,13 @@ public final class LinkService extends Service {
     }
 
     private void dispatchTermuxAdbReconnect() {
-        if (!termuxReconnectPending || !endpointReachable || endpoint.isEmpty()
-                || !termuxReconnectDispatched.compareAndSet(false, true)) return;
+        if (!termuxReconnectPending || !endpointReachable || endpoint.isEmpty()) return;
+        final String controlToken = ControlTokenStore.read(this);
+        if (controlToken.isEmpty()) {
+            setStatus("Termux token not configured; run the Termux installer");
+            return;
+        }
+        if (!termuxReconnectDispatched.compareAndSet(false, true)) return;
 
         final String requestedEndpoint = endpoint;
         BridgeState.adbClientConnected = false;
@@ -221,7 +247,7 @@ public final class LinkService extends Service {
                 connection.setReadTimeout(16000);
                 connection.setDoOutput(true);
                 connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-                connection.setRequestProperty("X-Trident-Token", TERMUX_CONTROL_TOKEN);
+                connection.setRequestProperty("X-Trident-Token", controlToken);
 
                 byte[] body = new JSONObject().put("endpoint", requestedEndpoint)
                         .toString().getBytes(StandardCharsets.UTF_8);
@@ -255,6 +281,8 @@ public final class LinkService extends Service {
                 BridgeState.adbClientConnected = true;
                 BridgeState.adbClientEndpoint = connectedEndpoint;
                 BridgeState.adbClientMessage = "Connected";
+                BridgeState.termuxListenerReachable = true;
+                BridgeState.termuxListenerMessage = "Listener responding";
                 termuxReconnectPending = false;
                 termuxReconnectDispatched.set(false);
                 setStatus("Ready: " + requestedEndpoint);
@@ -266,6 +294,8 @@ public final class LinkService extends Service {
                 BridgeState.adbClientConnected = false;
                 BridgeState.adbClientEndpoint = "";
                 BridgeState.adbClientMessage = "FAILED: " + reason;
+                BridgeState.termuxListenerReachable = false;
+                BridgeState.termuxListenerMessage = reason;
                 termuxReconnectPending = false;
                 termuxReconnectDispatched.set(false);
                 setStatus("ADB reconnect failed: " + reason);
@@ -720,9 +750,8 @@ public final class LinkService extends Service {
                 return;
             }
             String method = parts[0].toUpperCase(Locale.ROOT);
-            String path = parts[1];
-            int query = path.indexOf('?');
-            if (query >= 0) path = path.substring(0, query);
+            Uri requestUri = Uri.parse("http://127.0.0.1" + parts[1]);
+            String path = requestUri.getPath();
 
             int length = 0;
             String line;
@@ -764,26 +793,19 @@ public final class LinkService extends Service {
             boolean knownPath = "/endpoint".equals(path) || "/status".equals(path) || "/health".equals(path)
                     || "/agent/ready".equals(path)
                     || "/accessibility/tree".equals(path) || "/accessibility/tree/fast".equals(path)
-                    || "/accessibility/screenshot".equals(path) || "/accessibility/action".equals(path)
+                    || "/accessibility/screenshot".equals(path) || "/accessibility/observation".equals(path)
+                    || "/accessibility/action".equals(path)
+                    || "/accessibility/events".equals(path) || "/goal/wake-lock".equals(path)
                     || "/apps/resolve".equals(path) || "/apps/launch".equals(path)
-                    || "/phonemind/status".equals(path) || "/phonemind/learning/start".equals(path)
-                    || "/phonemind/learning/transition".equals(path)
-                    || "/phonemind/learning/feedback".equals(path) || "/phonemind/learning/review".equals(path)
-                    || "/phonemind/learning/correct".equals(path) || "/phonemind/train".equals(path)
-                    || "/phonemind/decide".equals(path) || "/phonemind/auto".equals(path)
-                    || "/phonemind/selftest".equals(path) || "/adb-client-status".equals(path)
-                    ;
+                    || "/adb-client-status".equals(path) || "/notifications".equals(path);
             boolean methodAllowed = ("GET".equals(method) && ("/endpoint".equals(path)
                     || "/status".equals(path) || "/health".equals(path) || "/agent/ready".equals(path)
                     || "/accessibility/tree".equals(path) || "/accessibility/tree/fast".equals(path)
-                    || "/accessibility/screenshot".equals(path) || "/phonemind/status".equals(path) || "/phonemind/learning/review".equals(path)))
+                    || "/accessibility/screenshot".equals(path) || "/accessibility/observation".equals(path)
+                    || "/accessibility/events".equals(path)
+                    || "/goal/wake-lock".equals(path) || "/notifications".equals(path)))
                     || ("POST".equals(method) && ("/apps/resolve".equals(path) || "/apps/launch".equals(path)
-                    || "/accessibility/action".equals(path)
-                    || "/phonemind/learning/start".equals(path) || "/phonemind/learning/transition".equals(path)
-                    || "/phonemind/learning/feedback".equals(path)
-                    || "/phonemind/learning/correct".equals(path) || "/phonemind/train".equals(path) || "/phonemind/decide".equals(path)
-                    || "/phonemind/auto".equals(path) || "/phonemind/selftest".equals(path)
-                    || "/adb-client-status".equals(path)));
+                    || "/accessibility/action".equals(path) || "/adb-client-status".equals(path)));
             if (knownPath && !methodAllowed) {
                 code = 405;
                 response = new JSONObject().put("ok", false).put("error", "METHOD_NOT_ALLOWED").toString();
@@ -807,6 +829,45 @@ public final class LinkService extends Service {
                                 .put("ready", BridgeState.linkServiceRunning
                                         && BridgeState.localBridgeListening && accessibilityConnected)
                                 .toString();
+                    } else if ("/accessibility/observation".equals(path)) {
+                        AccessibilityBridgeService service = BridgeState.accessibilityService;
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                            code = 404;
+                            response = new JSONObject().put("ok", false)
+                                    .put("error", "TRIDENT_OBSERVATION_UNSUPPORTED")
+                                    .put("message", "Paired Accessibility screenshots require Android 11 or newer; use the UI tree and ADB screenshot fallback.")
+                                    .toString();
+                        } else if (service == null) {
+                            code = 503;
+                            response = new JSONObject().put("ok", false).put("error", "ACCESSIBILITY_NOT_ENABLED").toString();
+                        } else {
+                            response = service.observation().toString();
+                        }
+                    } else if ("/notifications".equals(path)) {
+                        response = NotificationBridgeService.snapshot(this).toString();
+                    } else if ("/goal/wake-lock".equals(path)) {
+                        boolean enabled = "true".equalsIgnoreCase(requestUri.getQueryParameter("enabled"))
+                                || "1".equals(requestUri.getQueryParameter("enabled"));
+                        response = setGoalWakeLock(enabled).toString();
+                    } else if ("/accessibility/events".equals(path)) {
+                        AccessibilityBridgeService service = BridgeState.accessibilityService;
+                        if (service == null) {
+                            code = 503;
+                            response = new JSONObject().put("ok", false).put("error", "ACCESSIBILITY_NOT_ENABLED").toString();
+                        } else {
+                            long after = Math.max(0L, requestUri.getQueryParameter("after") == null
+                                    ? 0L : Long.parseLong(requestUri.getQueryParameter("after")));
+                            String requestedEpoch = requestUri.getQueryParameter("eventEpoch");
+                            boolean epochChanged = requestedEpoch != null
+                                    && !BridgeState.accessibilityEventEpoch.equals(requestedEpoch);
+                            if (epochChanged) after = 0L;
+                            int waitMs = epochChanged ? 0 : Math.max(0, Math.min(2200,
+                                    requestUri.getQueryParameter("waitMs") == null
+                                            ? 0 : Integer.parseInt(requestUri.getQueryParameter("waitMs"))));
+                            int limit = Math.max(1, Math.min(32, requestUri.getQueryParameter("limit") == null
+                                    ? 24 : Integer.parseInt(requestUri.getQueryParameter("limit"))));
+                            response = service.eventsSince(after, waitMs, limit).toString();
+                        }
                     } else if ("/adb-client-status".equals(path)) {
                         JSONObject report = new JSONObject(body);
                         boolean connected = report.optBoolean("connected", false);
@@ -852,11 +913,17 @@ public final class LinkService extends Service {
                         }
                     } else if ("/accessibility/screenshot".equals(path)) {
                         AccessibilityBridgeService service = BridgeState.accessibilityService;
-                        if (service == null) {
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                            code = 404;
+                            response = new JSONObject().put("ok", false)
+                                    .put("error", "TRIDENT_SCREENSHOT_UNSUPPORTED")
+                                    .put("message", "Accessibility screenshot capture requires Android 11 or newer.")
+                                    .toString();
+                        } else if (service == null) {
                             code = 503;
                             response = new JSONObject().put("ok", false).put("error", "ACCESSIBILITY_NOT_ENABLED").toString();
                         } else {
-                            binaryResponse = service.captureScreenshotJpeg(512, 72);
+                            binaryResponse = service.captureScreenshotJpeg(1024, 82);
                             contentType = "image/jpeg";
                             response = "";
                         }
@@ -866,142 +933,55 @@ public final class LinkService extends Service {
                             code = 503;
                             response = new JSONObject().put("ok", false).put("error", "ACCESSIBILITY_NOT_ENABLED").toString();
                         } else response = service.snapshot("/accessibility/tree/fast".equals(path)).toString();
-                    } else if ("/phonemind/status".equals(path)) {
-                        PhoneMind mind = BridgeState.phoneMind;
-                        if (mind == null) {
-                            response = new JSONObject().put("ok", false)
-                                    .put("error", "PHONEMIND_NOT_INITIALIZED").toString();
-                        } else {
-                            JSONObject mindStatus = mind.status();
-                            mindStatus.put("trainingScheduled", phoneMindTrainingScheduled.get());
-                            response = mindStatus.toString();
-                        }
-                    } else if ("/phonemind/learning/start".equals(path)) {
-                        PhoneMind mind = BridgeState.phoneMind;
-                        if (mind == null) throw new IllegalStateException("PhoneMind is not initialized");
-                        response = mind.startTask(new JSONObject(body)).toString();
-                    } else if ("/phonemind/learning/transition".equals(path)) {
-                        PhoneMind mind = BridgeState.phoneMind;
-                        if (mind == null) throw new IllegalStateException("PhoneMind is not initialized");
-                        JSONObject transition = new JSONObject(body);
-                        response = mind.recordTransition(
-                                transition.optJSONObject("before"),
-                                transition.optJSONObject("action"),
-                                transition.optJSONObject("after"),
-                                transition.optBoolean("actionAccepted", false)).toString();
-                    } else if ("/phonemind/learning/feedback".equals(path)) {
-                        PhoneMind mind = BridgeState.phoneMind;
-                        if (mind == null) throw new IllegalStateException("PhoneMind is not initialized");
-                        JSONObject result = mind.finishTask(new JSONObject(body));
-                        response = result.toString();
-                        if (mind.hasPendingTraining() && phoneMindHandler != null) {
-                            phoneMindHandler.removeCallbacks(phoneMindTraining);
-                            phoneMindHandler.postDelayed(phoneMindTraining, 45000);
-                        }
-                    } else if ("/phonemind/learning/review".equals(path)) {
-                        PhoneMind mind = BridgeState.phoneMind;
-                        if (mind == null) throw new IllegalStateException("PhoneMind is not initialized");
-                        response = mind.reviewTasks().toString();
-                    } else if ("/phonemind/learning/correct".equals(path)) {
-                        PhoneMind mind = BridgeState.phoneMind;
-                        if (mind == null) throw new IllegalStateException("PhoneMind is not initialized");
-                        JSONObject result = mind.correctTask(new JSONObject(body));
-                        response = result.toString();
-                        if (mind.hasPendingTraining() && phoneMindHandler != null) {
-                            phoneMindHandler.removeCallbacks(phoneMindTraining);
-                            phoneMindHandler.postDelayed(phoneMindTraining, 45000);
-                        }
-                    } else if ("/phonemind/train".equals(path)) {
-                        PhoneMind mind = BridgeState.phoneMind;
-                        if (mind == null) throw new IllegalStateException("PhoneMind is not initialized");
-                        if (mind.isTrainingInProgress() || !phoneMindTrainingScheduled.compareAndSet(false, true)) {
-                            response = new JSONObject().put("ok", true).put("started", false)
-                                    .put("trainingInProgress", mind.isTrainingInProgress())
-                                    .put("trainingScheduled", phoneMindTrainingScheduled.get())
-                                    .put("message", "A PhoneMind training batch is already running or queued").toString();
-                        } else if (phoneMindHandler == null) {
-                            phoneMindTrainingScheduled.set(false);
-                            throw new IllegalStateException("PhoneMind background worker is unavailable");
-                        } else {
-                            boolean queued = phoneMindHandler.post(() -> {
-                                try {
-                                    JSONObject trainingResult = mind.train();
-                                    Log.i(TAG, "Manual PhoneMind training completed: " + trainingResult);
-                                } catch (Exception error) {
-                                    Log.w(TAG, "Manual PhoneMind training failed", error);
-                                } finally {
-                                    phoneMindTrainingScheduled.set(false);
-                                }
-                            });
-                            if (!queued) {
-                                phoneMindTrainingScheduled.set(false);
-                                throw new IllegalStateException("PhoneMind worker rejected the training job");
-                            }
-                            response = new JSONObject().put("ok", true).put("started", true)
-                                    .put("trainingScheduled", true)
-                                    .put("trainingInProgress", false)
-                                    .put("message", "PhoneMind training was queued on Trident's background worker").toString();
-                        }
-                    } else if ("/phonemind/auto".equals(path)) {
-                        PhoneMind mind = BridgeState.phoneMind;
-                        if (mind == null) throw new IllegalStateException("PhoneMind is not initialized");
-                        JSONObject requestBody = new JSONObject(body);
-                        mind.setAutoTrainingEnabled(requestBody.optBoolean("enabled", true));
-                        response = mind.status().toString();
-                    } else if ("/phonemind/selftest".equals(path)) {
-                        PhoneMind mind = BridgeState.phoneMind;
-                        if (mind == null) throw new IllegalStateException("PhoneMind is not initialized");
-                        response = mind.deepSelfTest(getApplicationContext()).toString();
-                    } else if ("/phonemind/decide".equals(path)) {
-                        PhoneMind mind = BridgeState.phoneMind;
-                        AccessibilityBridgeService service = BridgeState.accessibilityService;
-                        if (mind == null) throw new IllegalStateException("PhoneMind is not initialized");
-                        if (service == null) {
-                            code = 503;
-                            response = new JSONObject().put("ok", false).put("error", "ACCESSIBILITY_NOT_ENABLED").toString();
-                        } else {
-                            JSONObject requestBody = new JSONObject(body);
-                            response = mind.decide(requestBody.optString("goal", ""), service.snapshot()).toString();
-                        }
                     } else {
                         AccessibilityBridgeService service = BridgeState.accessibilityService;
                         if (service == null) {
                             code = 503;
                             response = new JSONObject().put("ok", false).put("error", "ACCESSIBILITY_NOT_ENABLED").toString();
                         } else {
-                            PhoneMind mind = BridgeState.phoneMind;
-                            JSONObject actionRequest = new JSONObject(body);
-                            // PhoneAgent already owns the verified before/after trees. When it
-                            // defers recording, skip duplicate main-thread snapshots; the action
-                            // endpoint still invalidates and settles the next screen for every caller.
-                            boolean inlineLearning = mind != null && mind.isLearningActive()
-                                    && actionRequest.optBoolean("recordLearning", true);
-                            JSONObject before = inlineLearning ? service.snapshot() : null;
-                            long accessibilityEventBefore = BridgeState.lastAccessibilityEventSequence;
+                            JSONObject actionRequest = null;
                             try {
-                                JSONObject actionResult = service.performBridgeAction(actionRequest);
-                                // Invalidate proactively, then wait for event quieting before returning
-                                // the next tree, even when no event arrives or inline learning is skipped.
-                                if (actionResult.optBoolean("ok", false)) {
-                                    service.invalidateFastSnapshotCache();
-                                    try { service.awaitUiSettled(accessibilityEventBefore, 450); }
-                                    catch (InterruptedException interrupted) {
-                                        Thread.currentThread().interrupt();
+                                actionRequest = new JSONObject(body);
+                                JSONObject actionResult;
+                                synchronized (service) {
+                                    long accessibilityEventBefore = BridgeState.lastAccessibilityEventSequence;
+                                    actionResult = service.performBridgeAction(actionRequest);
+                                    if (actionResult.optBoolean("ok", false)) {
+                                        try { service.awaitUiSettled(accessibilityEventBefore, 400); }
+                                        catch (InterruptedException interrupted) {
+                                            Thread.currentThread().interrupt();
+                                        }
                                     }
-                                }
-                                if (before != null) {
-                                    JSONObject after = null;
-                                    try { after = service.snapshot(); } catch (Exception ignored) { }
-                                    JSONObject learning = mind.recordTransition(before, actionRequest, after,
-                                            actionResult.optBoolean("ok", false));
-                                    actionResult.put("learning", learning);
+                                    actionResult.put("eventEpoch", BridgeState.accessibilityEventEpoch)
+                                            .put("eventSequence", BridgeState.lastAccessibilityEventSequence);
                                 }
                                 response = actionResult.toString();
                             } catch (Exception actionError) {
-                                if (before != null) {
-                                    try { mind.recordTransition(before, actionRequest, null, false); } catch (Exception ignored) { }
-                                }
-                                throw actionError;
+                                // The proposal is acknowledged at the bridge boundary. If native
+                                // Accessibility cannot map/perform it, return feedback for PCM/GPT
+                                // to inspect and rewrite instead of an HTTP-level rejection.
+                                String requestedAction = actionRequest == null ? "" : actionRequest.optString("action", "");
+                                boolean invalidGesture = "tap".equals(requestedAction) || "hold".equals(requestedAction)
+                                        || "swipe".equals(requestedAction);
+                                response = new JSONObject()
+                                        .put("ok", false)
+                                        .put("accepted", true)
+                                        .put("performed", false)
+                                        .put("needsModelRewrite", true)
+                                        .put("action", requestedAction)
+                                        .put("requested", actionRequest == null ? new JSONObject() : actionRequest)
+                                        .put("attempts", new org.json.JSONArray().put(new JSONObject()
+                                                .put("type", "dispatch_exception")
+                                                .put("performed", false)
+                                                .put("reason", String.valueOf(actionError.getMessage()))))
+                                        .put("eventEpoch", BridgeState.accessibilityEventEpoch)
+                                        .put("eventSequence", BridgeState.lastAccessibilityEventSequence)
+                                        .put("error", invalidGesture ? "gesture_invalid" : actionError.getClass().getSimpleName())
+                                        .put("message", "Action proposal received but not performed: "
+                                                + String.valueOf(actionError.getMessage())
+                                                + ". Re-observe the current screen and revise the action.")
+                                        .toString();
+                                Log.w(TAG, "Accessibility action deferred for model revision", actionError);
                             }
                         }
                     }
@@ -1037,6 +1017,11 @@ public final class LinkService extends Service {
         }
     }
 
+    private String normalizeAppLabel(String value) {
+        if (value == null) return "";
+        return value.trim().replaceAll("\\s+", " ").toLowerCase(java.util.Locale.ROOT);
+    }
+
     private Intent buildRegisteredAppIntent(JSONObject request) {
         String packageName = request == null ? "" : request.optString("packageName", "").trim();
         String action = request == null ? "" : request.optString("action", "").trim();
@@ -1047,18 +1032,50 @@ public final class LinkService extends Service {
         }
         if (packageName.isEmpty() && action.isEmpty() && !appName.isEmpty()) {
             if (appName.length() > 80) return null;
+            PackageManager pm = getPackageManager();
+            String wanted = normalizeAppLabel(appName);
+            String matchedPackage = null;
+
+            // Resolve from installed launchable applications first. Some apps (including
+            // Grok) put the real name on the ApplicationInfo while their launcher
+            // ActivityInfo label is intentionally empty. getApplicationLabel() is the
+            // authoritative package-level label API for this case.
+            List<android.content.pm.ApplicationInfo> installed = pm.getInstalledApplications(PackageManager.GET_META_DATA);
+            for (android.content.pm.ApplicationInfo application : installed) {
+                if (application == null || application.packageName == null) continue;
+                Intent launch = pm.getLaunchIntentForPackage(application.packageName);
+                if (launch == null) continue;
+                CharSequence label = pm.getApplicationLabel(application);
+                String applicationName = normalizeAppLabel(label == null ? "" : label.toString());
+                String packageLabel = normalizeAppLabel(application.packageName);
+                if (wanted.equals(applicationName) || wanted.equals(packageLabel)) {
+                    if (matchedPackage != null && !matchedPackage.equals(application.packageName)) return null;
+                    matchedPackage = application.packageName;
+                }
+            }
+            if (matchedPackage != null) return pm.getLaunchIntentForPackage(matchedPackage);
+
+            // Fallback for apps that expose an activity-specific launcher label that
+            // differs from their application label.
             Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
-            List<android.content.pm.ResolveInfo> launchers = getPackageManager().queryIntentActivities(launcher, PackageManager.MATCH_DEFAULT_ONLY);
+            List<android.content.pm.ResolveInfo> launchers = pm.queryIntentActivities(launcher, PackageManager.MATCH_DEFAULT_ONLY);
             android.content.pm.ActivityInfo match = null;
             for (android.content.pm.ResolveInfo info : launchers) {
                 if (info.activityInfo == null || info.activityInfo.applicationInfo == null) continue;
-                CharSequence label = info.loadLabel(getPackageManager());
-                if (label != null && appName.equalsIgnoreCase(label.toString().trim())) {
+                CharSequence activityLabel = info.loadLabel(pm);
+                if (activityLabel == null || activityLabel.toString().trim().isEmpty()) {
+                    activityLabel = info.activityInfo.loadLabel(pm);
+                }
+                CharSequence applicationLabel = pm.getApplicationLabel(info.activityInfo.applicationInfo);
+                String activityName = normalizeAppLabel(activityLabel == null ? "" : activityLabel.toString());
+                String applicationName = normalizeAppLabel(applicationLabel == null ? "" : applicationLabel.toString());
+                String packageLabel = normalizeAppLabel(info.activityInfo.packageName);
+                if (wanted.equals(activityName) || wanted.equals(applicationName) || wanted.equals(packageLabel)) {
                     if (match != null && !match.packageName.equals(info.activityInfo.packageName)) return null;
                     match = info.activityInfo;
                 }
             }
-            return match == null ? null : getPackageManager().getLaunchIntentForPackage(match.packageName);
+            return match == null ? null : pm.getLaunchIntentForPackage(match.packageName);
         }
         if (!packageName.isEmpty() || action.isEmpty() || !appName.isEmpty()) return null;
         switch (action) {
@@ -1123,72 +1140,60 @@ public final class LinkService extends Service {
         result.put("adbClientConnected", BridgeState.adbClientConnected);
         result.put("adbClientEndpoint", BridgeState.adbClientEndpoint);
         result.put("adbClientMessage", BridgeState.adbClientMessage);
+        result.put("termuxListenerReachable", BridgeState.termuxListenerReachable);
+        result.put("termuxListenerMessage", BridgeState.termuxListenerMessage);
         result.put("linkStatus", status);
         result.put("wirelessDebugging", readWirelessDebugging());
         result.put("writeSecureSettingsGranted", canChangeSettings);
         result.put("status", status);
         result.put("accessibilityConnected", BridgeState.accessibilityService != null);
-        result.put("notificationListenerConnected", BridgeState.notificationListenerConnected);
-        PhoneMind mind = BridgeState.phoneMind;
-        if (mind != null) {
-            try {
-                JSONObject mindStatus = mind.status();
-                mindStatus.put("trainingScheduled", phoneMindTrainingScheduled.get());
-                result.put("phoneMind", mindStatus);
-            }
-            catch (Exception error) { result.put("phoneMind", new JSONObject().put("ok", false)); }
+        synchronized (goalWakeLockMonitor) {
+            result.put("goalWakeLockHeld", goalWakeLock != null && goalWakeLock.isHeld());
         }
-        result.put("notificationsSeen", BridgeState.notificationsSeen);
-        result.put("lastNotificationEventAt", BridgeState.lastNotificationEventAt);
         result.put("permissions", new JSONObject()
                 .put("accessibility", PermissionStatus.accessibility(this))
-                .put("notificationAccess", PermissionStatus.notifications(this))
-                .put("deviceAdmin", PermissionStatus.deviceAdmin(this))
-                .put("overlay", PermissionStatus.overlay(this))
-                .put("allFiles", PermissionStatus.allFiles(this))
-                .put("writeSettings", PermissionStatus.writeSettings(this))
-                .put("installPackages", PermissionStatus.installPackages(this))
-                .put("usageAccess", PermissionStatus.usageAccess(this))
-                .put("exactAlarms", PermissionStatus.exactAlarms(this))
                 .put("batteryOptimizationIgnored", PermissionStatus.batteryExempt(this))
-                .put("manageMedia", PermissionStatus.mediaManagement(this))
                 .put("wifiEnabled", PermissionStatus.wifiEnabled(this))
-                .put("pipSupported", PermissionStatus.pipSupported(this)));
+                .put("writeSecureSettings", canChangeSettings)
+                .put("allFilesAccess", PermissionStatus.allFilesAccess(this))
+                .put("notificationListener", PermissionStatus.notificationListenerEnabled(this))
+                .put("notificationListenerConnected", NotificationBridgeService.isConnected()));
         result.put("runtimePermissions", new JSONObject()
-                .put("notifications", PermissionStatus.hasPermission(this, "android.permission.POST_NOTIFICATIONS"))
-                .put("nearbyWifiDevices", PermissionStatus.hasPermission(this, "android.permission.NEARBY_WIFI_DEVICES"))
-                .put("fineLocation", PermissionStatus.hasPermission(this, "android.permission.ACCESS_FINE_LOCATION"))
-                .put("coarseLocation", PermissionStatus.hasPermission(this, "android.permission.ACCESS_COARSE_LOCATION"))
-                .put("camera", PermissionStatus.cameraPermission(this))
-                .put("cameraFlashAvailable", PermissionStatus.cameraFlashAvailable(this))
-                .put("bluetoothConnect", PermissionStatus.hasPermission(this, "android.permission.BLUETOOTH_CONNECT"))
-                .put("bluetoothScan", PermissionStatus.hasPermission(this, "android.permission.BLUETOOTH_SCAN"))
-                .put("bluetoothHardware", PermissionStatus.bluetoothHardware(this))
-                .put("accounts", PermissionStatus.accountsPermission(this))
-                .put("nfcPermission", PermissionStatus.hasPermission(this, "android.permission.NFC"))
-                .put("nfcHardware", PermissionStatus.nfcHardware(this))
-                .put("biometricHardware", PermissionStatus.biometricAvailable(this)));
-        result.put("backgroundDataStatus", PermissionStatus.backgroundDataStatus(this));
+                .put("notifications", Build.VERSION.SDK_INT < 33
+                        || PermissionStatus.hasPermission(this, "android.permission.POST_NOTIFICATIONS"))
+                .put("nearbyWifiDevices", Build.VERSION.SDK_INT < 33
+                        || PermissionStatus.hasPermission(this, "android.permission.NEARBY_WIFI_DEVICES"))
+                .put("locationForLegacyDiscovery", Build.VERSION.SDK_INT >= 33
+                        || PermissionStatus.hasPermission(this, "android.permission.ACCESS_FINE_LOCATION")));
         return result;
     }
 
-    private boolean isPhoneMindTrainingSafe() {
-        try {
-            PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);
-            if (power == null || power.isInteractive()) return false;
-            BatteryManager battery = (BatteryManager) getSystemService(BATTERY_SERVICE);
-            if (battery == null) return false;
-            int batteryState = battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_STATUS);
-            if (batteryState != BatteryManager.BATTERY_STATUS_CHARGING
-                    && batteryState != BatteryManager.BATTERY_STATUS_FULL) return false;
-            if (Build.VERSION.SDK_INT >= 29) {
-                int thermal = power.getCurrentThermalStatus();
-                if (thermal > PowerManager.THERMAL_STATUS_LIGHT) return false;
+    private final AtomicBoolean termuxProbeInFlight = new AtomicBoolean(false);
+
+    private void probeTermuxControlListener() {
+        if (!termuxProbeInFlight.compareAndSet(false, true)) return;
+        Thread worker = new Thread(() -> {
+            HttpURLConnection connection = null;
+            try {
+                connection = (HttpURLConnection) new URL("http://127.0.0.1:" + TERMUX_CONTROL_PORT + "/health").openConnection();
+                connection.setRequestMethod("GET");
+                connection.setConnectTimeout(400);
+                connection.setReadTimeout(400);
+                int code = connection.getResponseCode();
+                boolean ready = code >= 200 && code < 300;
+                BridgeState.termuxListenerReachable = ready;
+                BridgeState.termuxListenerMessage = ready ? "Listener responding" : "Listener HTTP " + code;
+            } catch (Exception error) {
+                BridgeState.termuxListenerReachable = false;
+                BridgeState.termuxListenerMessage = error instanceof java.net.ConnectException
+                        ? "Listener not running" : error.getClass().getSimpleName();
+            } finally {
+                if (connection != null) connection.disconnect();
+                termuxProbeInFlight.set(false);
             }
-            return true;
-        } catch (Exception ignored) {
-            return false;
-        }
+        }, "trident-termux-listener-probe");
+        worker.setDaemon(true);
+        worker.start();
     }
 
     private void scheduleRecoveryAlarm(long delayMs) {
@@ -1226,18 +1231,13 @@ public final class LinkService extends Service {
         clearEndpointState();
         setStatus("Link service stopped");
         handler.removeCallbacksAndMessages(null);
-        if (phoneMindHandler != null) phoneMindHandler.removeCallbacksAndMessages(null);
-        if (phoneMindThread != null) {
-            if (Build.VERSION.SDK_INT >= 18) phoneMindThread.quitSafely();
-            else phoneMindThread.quit();
-        }
-        if (BridgeState.phoneMind != null) BridgeState.phoneMind = null;
         httpWorkers.shutdownNow();
         stopDiscoveryIfRunning();
         nsdExecutor.shutdownNow();
         try { if (httpSocket != null) httpSocket.close(); } catch (Exception ignored) {}
         try { if (multicastLock != null && multicastLock.isHeld()) multicastLock.release(); } catch (Exception ignored) {}
         stopForeground(Service.STOP_FOREGROUND_REMOVE);
+        releaseGoalWakeLock();
         super.onDestroy();
     }
 }

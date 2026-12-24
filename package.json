@@ -1,9 +1,9 @@
 {
   "name": "phone-control-mcp",
-  "version": "0.8.1",
+  "version": "1.0.2",
   "private": false,
   "type": "module",
-  "description": "Accessibility-first Android phone control MCP with an optional configurable vision provider",
+  "description": "Accessibility-first Android phone control MCP with Codex OAuth screenshot understanding",
   "scripts": {
     "build:vision": "bash scripts/build-image-preprocessor.sh",
     "test": "node --test",

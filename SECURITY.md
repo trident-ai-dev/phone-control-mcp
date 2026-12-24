@@ -4,7 +4,7 @@ Do not report vulnerabilities in public issues. Please use GitHub's private vuln
 
 ## User safety
 
-This software can inspect screen contents and perform user-interface actions after Android Accessibility permission is enabled. Keep the bridge bound to loopback, protect local token/signing files, and review every permission prompt. The optional NVIDIA vision tool sends screenshots to an external service when invoked.
+This software can inspect screen contents and perform user-interface actions after Android Accessibility permission is enabled. Keep the bridge bound to loopback, protect local token/signing files, and review every permission prompt. The optional OpenAI ChatGPT vision tool sends screenshots to OpenAI when phone_visual_understanding is explicitly invoked.
 
 ## Secret handling
 

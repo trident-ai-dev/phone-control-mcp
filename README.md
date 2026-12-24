@@ -1,91 +1,107 @@
-# Phone Control MCP
+# Phone Control MCP 1.0.2 + Trident Android 3.0.3
 
-**Accessibility-first Android control from Termux, exposed as an MCP server.**
+Phone Control MCP (PCM) is an Android/Termux MCP server for controlling a real Android device. Trident is its native Android companion. Together they provide Accessibility-first screen observation and actions, plus continuous natural-language goals planned and independently verified by GPT-6-Luna through a user's ChatGPT sign-in.
 
-Phone Control MCP gives an MCP-capable assistant a controlled interface to observe an Android phone, perform one explicitly selected UI action at a time, and observe the result. The companion Android app, **Trident**, provides the native Accessibility bridge and local PhoneMind learning component.
+## Download Trident
 
-> This project is designed for Android + Termux. It does not provide a cloud relay or remote Internet control. The Trident bridge listens on loopback only.
+**[Download Trident Android 3.0.3 APK](releases/TridentAdbSmart-3.0.3.apk)**
 
-## What is included
+The APK is a public, token-free distribution build. It does not contain your ChatGPT OAuth session, API keys, Termux control token, or Android signing private key. The installer generates a unique control token for each device and stores it separately in Termux and Trident's private app preferences.
 
-- `src/` — Node.js MCP server, ADB fallback, Trident bridge, bounded transition memory and provider-neutral optional vision client.
-- `trident-companion/` — complete Trident Android source, icons, Termux helper scripts and build/install/diagnostic scripts.
-- `tests/` — automated Node.js tests.
-- `docs/` — installation, security, architecture and troubleshooting guides.
+## What it does
 
-## Quick start
+- Runs the MCP server and continuous goal agent in Termux on the Android phone.
+- Uses Trident Accessibility for live screen structure, in-memory screenshots and UI actions; ADB is the compatibility fallback.
+- Maintains one continuous task across apps, screens and long operations, including daemon restarts.
+- Stores a text-only task checkpoint with the original goal, task graph, completed requirements, verified items, rolling memory and pending action. Screenshots are not written to the task journal.
+- Uses a separate completion audit and evidence ledger; a successful tap or planner claim alone does not mark a goal complete.
+- Uses a leased partial CPU wake lock during active goals and releases it at a terminal state.
+- Uses the account's ChatGPT OAuth connection for GPT-6-Luna screen understanding and planning. No OpenAI Platform API key or local model download is required for this path.
 
-1. Install Termux from a trusted distribution source and open it.
-2. Clone this repository and run `bash scripts/setup-termux.sh`.
-3. Run `npm test` and `npm run doctor`.
-4. Build the Trident companion after installing Android SDK Platform 36 and Build Tools 35.0.0: `cd trident-companion && scripts/build.sh`. The build creates an installation-specific local token and a signing key in `$HOME/.config/trident-adb-smart/`; neither is stored in this repository.
-5. Pair ADB with the phone through Android Developer options if needed, then run `scripts/install.sh` from the `trident-companion/` directory.
-6. Enable Trident's Accessibility service in Android Settings, open Trident, and run `scripts/doctor.sh`.
-7. Register `src/mcp/server.mjs` as a stdio MCP server in your MCP host.
+## Requirements
 
-Read **[docs/INSTALLATION.md](docs/INSTALLATION.md)** for the complete step-by-step guide and exact configuration examples.
+- Android 10 (API 29) or later; Android 11+ is recommended for native Accessibility screenshots.
+- Termux from the official F-Droid or GitHub distribution. Keep Termux and its add-ons from the same signing source.
+- Node.js 20+, Git, Android platform-tools/ADB, Python and Termux services.
+- Wireless debugging paired with Termux for the Trident installation and ADB fallback.
+- An MCP-capable assistant/host. GPT-6-Luna vision and autonomous planning require an eligible ChatGPT account sign-in.
 
-## How it works
+## Install on Android
 
-The assistant owns the task and chooses each next action. The MCP server does not turn a natural-language goal into an autonomous background action loop. The safe interaction pattern is: obtain a fresh Accessibility snapshot, select one action, execute that one action, then obtain and inspect a new snapshot.
+1. Install and open Termux. Clone this repository:
 
-Trident Accessibility is the primary observation/control path. ADB and UIAutomator are fallback paths. `phone_visual_understanding` is optional interpretation only: it does not select or execute actions.
+   ~~~sh
+   git clone https://github.com/trident-ai-dev/phone-control-mcp.git
+   cd phone-control-mcp
+   bash scripts/setup-termux.sh
+   ~~~
 
-## Core MCP tools
+2. Pair Termux with Android Wireless debugging. In Developer options, open **Wireless debugging → Pair device with pairing code** and follow the on-screen host/port and pairing code instructions:
 
-| Tool | Purpose |
-|---|---|
-| `phone_health` | Read-only status of ADB, Trident, Accessibility and optional vision configuration. |
-| `phone_accessibility_snapshot` | Get the current screen's visible/interactive Accessibility nodes and their paths. |
-| `phone_ui_action` | Execute exactly one validated UI action. |
-| `phone_ui_action_and_observe` | Execute one caller-selected action and return the verified next screen. |
-| `phone_snapshot` | Capture an in-memory screenshot plus Accessibility data. |
-| `phone_visual_understanding` | Optional configurable vision-model interpretation; observation only. |
-| `phone_learning_*` | Explicitly capture, review and correct task-level transitions for local PhoneMind learning. |
+   ~~~sh
+   adb pair HOST:PAIR_PORT
+   adb connect HOST:CONNECT_PORT
+   adb devices -l
+   ~~~
 
-## Bring your own vision provider (optional)
+   Use the pairing port and connect port shown by Android; they may be different and can change.
 
-Phone Control MCP uses an OpenAI-compatible Chat Completions API for image understanding. NVIDIA NIM + Nemotron 3.5 Super VL 120B-A12B remains the default, but users can select another provider, model, endpoint and API credential without changing source code. Compatible gateways and local servers can also be used when they accept `messages` with an `image_url` data URL and return `choices[0].message.content`.
+3. Install the downloaded APK and Termux bridge helpers:
 
-Configure these environment variables in the MCP host's protected environment or secret manager:
+   ~~~sh
+   bash trident-companion/scripts/install.sh releases/TridentAdbSmart-3.0.3.apk
+   ~~~
 
-```sh
-PHONE_CONTROL_VISION_PROVIDER="Your provider name"
-PHONE_CONTROL_VISION_API_URL="https://provider.example/v1/chat/completions"
-PHONE_CONTROL_VISION_MODEL="your-vision-model-id"
-PHONE_CONTROL_VISION_API_KEY="your-own-api-key"
-PHONE_CONTROL_VISION_AUTH_HEADER="authorization"
-PHONE_CONTROL_VISION_AUTH_SCHEME="Bearer"
-```
+   The installer creates a random per-device token at ~/.config/trident-adb-smart/control-token, installs the Termux services, provisions the token into Trident through an Android shell-only receiver, and starts the app. The token is not compiled into the distributed APK.
 
-For local endpoints that do not require authentication, set `PHONE_CONTROL_VISION_AUTH_MODE=none`. For providers that use a different key header, set `PHONE_CONTROL_VISION_AUTH_HEADER` (for example `x-api-key`) and leave `PHONE_CONTROL_VISION_AUTH_SCHEME` empty when the provider expects the raw key. `PHONE_CONTROL_VISION_STREAM=false` disables streaming. `PHONE_CONTROL_VISION_EXTRA_HEADERS_JSON` and `PHONE_CONTROL_VISION_EXTRA_BODY_JSON` add provider-specific options. See **[docs/VISION_PROVIDERS.md](docs/VISION_PROVIDERS.md)** for examples and supported settings.
+4. Open Trident and enable its Accessibility service in Android Settings. Grant notification access only if you need the phone_notifications tool. All-files access is optional and is not required for ordinary UI control.
 
-Do not put real keys in this repository, public MCP configs, screenshots or issue reports. The legacy `NVIDIA_API_KEY` variable continues to work with the default NVIDIA endpoint. `phone_vision_status` reports the chosen provider/model and whether credentials are configured, but never returns credential values. Visual analysis sends the current screenshot to that configured provider; Accessibility-only control does not need a vision API.
+5. Verify the installation:
+
+   ~~~sh
+   bash trident-companion/scripts/doctor.sh
+   npm test
+   npm run doctor
+   ~~~
+
+6. Start the MCP server with node src/mcp/server.mjs and register that command as a stdio MCP server in your assistant/host.
+
+7. Connect the ChatGPT account by calling phone_chatgpt_connect, complete sign-in in Chrome, and verify with phone_chatgpt_status. Then check available models with phone_chatgpt_models. Do not copy OAuth files or tokens into the repository.
+
+## Building Trident from source
+
+The APK can also be rebuilt on the device. Install Android SDK command-line tools and accept their licences, then install platform 36 and Build Tools 35.0.0. Set ANDROID_SDK_ROOT if your SDK is not at ~/.android-sdk.
+
+~~~sh
+cd trident-companion
+bash scripts/build.sh
+bash scripts/install.sh dist/TridentAdbSmart-3.0.3.apk
+~~~
+
+The release-signing keystore and passphrase are created in ~/.config/trident-adb-smart/, outside this repository. Keep them private and backed up. The per-device control token is created by the installer, not the build script.
+
+## Continuous goals
+
+Start one goal with phone_goal_start, monitor it with phone_goal_status, and stop it with phone_goal_cancel. The default maxSteps=0 and maxDurationMs=0 values mean no automatic decision-count or elapsed-time limit. A goal ends when its outcome is verified, it reaches a genuine blocker requiring user input, the user cancels it, or an unrecoverable runtime error occurs. Optional caller-supplied limits remain available.
+
+The task graph can hold up to 256 requirements, 500 ordered steps and 1,000 distinct items. The rolling memory and durable text-only journal preserve context and verified progress across daemon restarts. This is not a promise that every third-party app can be automated: captchas, authentication challenges, app failures, network outages and non-accessible custom screens can still require user intervention.
 
 ## Privacy and security
 
-- No API keys, signing keys, device pairing keys, private configuration files or local runtime data are included.
-- Trident's control token and Android signing key are generated locally at build time and stored outside the repository.
-- The Trident bridge binds to `127.0.0.1:18765`; do not expose it on a LAN or public interface.
-- Accessibility permission is powerful: it can read screen content and perform UI actions. Review the permissions and source before installation.
-- Android special permissions are user-controlled. Trident cannot silently grant Accessibility, notification access or other special access.
+- Never commit .env, OAuth credentials, signing keystores, passphrases, local control tokens, wireless-debugging keys, task journals or screenshots.
+- The public APK contains no per-device control token. The installer creates a unique token and stores it separately in Termux and Android app-private preferences. Only the Android shell-level bootstrap receiver can provision it.
+- The ChatGPT OAuth session is stored under ~/.config/phone-control-mcp/, outside the checkout.
+- The signing identity is stored under ~/.config/trident-adb-smart/, outside the checkout.
+- Screenshots are handled in memory and zeroed after use; the task journal is text-only. Explicit visual-understanding calls send the selected screenshot to the ChatGPT service.
+- The local Trident and Termux bridge endpoints bind to loopback, not Wi-Fi/LAN.
 
-See [SECURITY.md](SECURITY.md), [docs/PRIVACY.md](docs/PRIVACY.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Read docs/INSTALLATION.md, docs/ARCHITECTURE.md, docs/GOAL_AGENT_ARCHITECTURE.md, docs/PRIVACY.md, and SECURITY.md before using the project.
 
-## Compatibility
+## Tests
 
-- Android 10 / API 29 or later (Trident minimum).
-- Termux on the Android device.
-- Node.js 20 or later.
-- Android SDK Platform 36 and Build Tools 35.0.0 to compile Trident.
-- ADB is recommended for installation, initial pairing and fallback; Trident Accessibility is the primary runtime path.
-
-## Development
-
-```sh
+~~~sh
 npm test
-npm run build:vision   # optional native PNG/JPEG preprocessor
 npm run doctor
-```
+~~~
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+The test suite includes long-running goal continuity, task-graph merging, counted-item evidence, memory checkpoint/recovery, model OAuth handling, Accessibility/ADB paths and screenshot-buffer disposal.

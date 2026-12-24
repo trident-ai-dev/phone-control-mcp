@@ -1,9 +1,8 @@
 package dev.trident.adbsmart;
 
 import android.app.Activity;
-import android.app.admin.DevicePolicyManager;
-import android.content.ComponentName;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
@@ -21,17 +20,28 @@ import android.view.WindowManager;
 import android.app.PictureInPictureParams;
 import android.util.Rational;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
-import org.json.JSONObject;
 import java.util.ArrayList;
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.atomic.AtomicBoolean;
+import org.json.JSONObject;
 
 public final class MainActivity extends Activity {
+    private static final String GOAL_PREFS = "trident_goal_state";
+    private static final String GOAL_ACTIVE_ID = "active_goal_id";
+    private static final String GOAL_LAST_RESULT = "last_goal_result";
+    private static final String GOAL_REASONING_EFFORT = "reasoning_effort";
+    private static final String GOAL_CONTENT_MODE = "content_mode";
     private static final int COLOR_BACKGROUND = Color.rgb(7, 7, 7);
     private static final int COLOR_SURFACE = Color.rgb(17, 16, 14);
     private static final int COLOR_SURFACE_ALT = Color.rgb(25, 21, 16);
@@ -42,20 +52,27 @@ public final class MainActivity extends Activity {
     private static final int COLOR_TEXT_MUTED = Color.rgb(143, 135, 121);
     private static final int COLOR_BORDER = Color.rgb(57, 46, 30);
     private TextView status;
-    private TextView phoneMindStatus;
     private Button reconnectButton;
-    private Button phoneMindTrainButton;
-    private Button phoneMindAutoButton;
     private LinearLayout list;
+    private EditText goalInput;
+    private TextView goalStatus;
+    private Button goalRunButton;
+    private Button goalStopButton;
+    private Button goalReasoningButton;
+    private Button goalContentModeButton;
+    private TextView goalModeHint;
+    private String goalReasoningEffort = "max";
+    private String goalContentMode = "auto";
+    private final ExecutorService goalExecutor = Executors.newSingleThreadExecutor();
+    private volatile String activeGoalId = "";
+    private SharedPreferences goalPreferences;
+    private volatile boolean goalRequestBusy = false;
+    private volatile boolean goalPollInFlight = false;
     private final android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
-    private final ExecutorService phoneMindStatusExecutor = Executors.newSingleThreadExecutor(r -> {
-        Thread thread = new Thread(r, "phonemind-ui-status");
-        thread.setDaemon(true);
-        return thread;
-    });
-    private final AtomicBoolean phoneMindStatusInFlight = new AtomicBoolean(false);
     private volatile boolean activityDestroyed = false;
     private boolean reconnectInFlight = false;
+    private boolean cachedAccessibilityEnabled = false;
+    private boolean initialResumePending = true;
     private long reconnectStartedAt = 0L;
     private String reconnectNotice = "";
 
@@ -82,7 +99,7 @@ public final class MainActivity extends Activity {
                 finishReconnect(false, clientMessage.substring("FAILED:".length()).trim());
                 return;
             }
-            if (elapsed >= 15000L) {
+            if (elapsed >= 30000L) {
                 String detail = !clientMessage.isEmpty() ? clientMessage
                         : (BridgeState.linkStatus == null || BridgeState.linkStatus.trim().isEmpty()
                         ? "No ADB endpoint was discovered" : BridgeState.linkStatus);
@@ -97,13 +114,18 @@ public final class MainActivity extends Activity {
     private final Runnable refresh = new Runnable() {
         @Override public void run() {
             if (status != null) status.setText(buildStatusText());
-            refreshPhoneMindPanel();
-            handler.postDelayed(this, 2500);
+            handler.postDelayed(this, 6000);
         }
     };
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        goalPreferences = getSharedPreferences(GOAL_PREFS, MODE_PRIVATE);
+        activeGoalId = goalPreferences.getString(GOAL_ACTIVE_ID, "");
+        String savedEffort = goalPreferences.getString(GOAL_REASONING_EFFORT, "max");
+        if (effortIndex(savedEffort) >= 0) goalReasoningEffort = savedEffort;
+        String savedContentMode = goalPreferences.getString(GOAL_CONTENT_MODE, "auto");
+        if (contentModeIndex(savedContentMode) >= 0) goalContentMode = savedContentMode;
         applyWindowTheme();
         configureSoftInputMode();
         buildUi();
@@ -251,7 +273,82 @@ public final class MainActivity extends Activity {
         actionBottomParams.bottomMargin = dp(23);
         root.addView(actionsBottom, actionBottomParams);
 
-        addPhoneMindPanel(root);
+        // One goal entry point for the autonomous PCM agent. Trident only submits
+        // the goal and displays progress; all model reasoning and phone execution
+        // remain inside the Termux PCM process.
+        LinearLayout goalCard = new LinearLayout(this);
+        goalCard.setOrientation(LinearLayout.VERTICAL);
+        goalCard.setPadding(dp(15), dp(14), dp(15), dp(14));
+        goalCard.setBackground(roundedSurface(COLOR_SURFACE, COLOR_BORDER, 17));
+        LinearLayout.LayoutParams goalCardParams = matchWrap();
+        goalCardParams.bottomMargin = dp(22);
+        root.addView(goalCard, goalCardParams);
+
+        TextView goalEyebrow = styledText("AUTONOMOUS GOAL", 10, COLOR_GOLD, true);
+        goalEyebrow.setLetterSpacing(0.15f);
+        goalCard.addView(goalEyebrow, matchWrap());
+
+        TextView goalCopy = styledText("Describe what you want your phone to do. PCM handles the task and reports the result.", 11,
+                COLOR_TEXT_SECONDARY, false);
+        goalCopy.setPadding(0, dp(5), 0, dp(10));
+        goalCard.addView(goalCopy, matchWrap());
+
+        goalInput = new EditText(this);
+        goalInput.setTextColor(COLOR_TEXT);
+        goalInput.setHintTextColor(COLOR_TEXT_MUTED);
+        goalInput.setHint("Example: Open Chrome and find the official AKTU website");
+        goalInput.setTextSize(13);
+        goalInput.setGravity(Gravity.TOP | Gravity.START);
+        goalInput.setMinLines(2);
+        goalInput.setMaxLines(4);
+        goalInput.setPadding(dp(12), dp(11), dp(12), dp(11));
+        goalInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        goalInput.setBackground(roundedSurface(COLOR_SURFACE_ALT, COLOR_BORDER, 12));
+        goalCard.addView(goalInput, matchWrap());
+
+        LinearLayout goalModeRow = horizontalRow();
+        goalReasoningButton = actionButton("THINKING · " + goalReasoningEffort.toUpperCase(java.util.Locale.ROOT), false);
+        goalReasoningButton.setTextSize(10);
+        goalReasoningButton.setOnClickListener(v -> showReasoningEffortDialog());
+        goalModeRow.addView(goalReasoningButton, weightedActionParams());
+        goalContentModeButton = actionButton("OUTPUT · " + goalContentMode.toUpperCase(java.util.Locale.ROOT), false);
+        goalContentModeButton.setTextSize(10);
+        goalContentModeButton.setOnClickListener(v -> showContentModeDialog());
+        LinearLayout.LayoutParams contentModeParams = weightedActionParams();
+        contentModeParams.leftMargin = dp(8);
+        goalModeRow.addView(goalContentModeButton, contentModeParams);
+        LinearLayout.LayoutParams goalModeParams = matchWrap();
+        goalModeParams.topMargin = dp(8);
+        goalCard.addView(goalModeRow, goalModeParams);
+
+        goalModeHint = styledText("", 10, COLOR_TEXT_MUTED, false);
+        goalModeHint.setPadding(dp(2), dp(6), dp(2), 0);
+        goalModeHint.setLineSpacing(dp(2), 1.0f);
+        goalCard.addView(goalModeHint, matchWrap());
+        updateGoalModeUi();
+
+        LinearLayout goalButtons = horizontalRow();
+        goalRunButton = actionButton("▶   Run goal", true);
+        goalRunButton.setOnClickListener(v -> submitGoal());
+        goalButtons.addView(goalRunButton, weightedActionParams());
+        goalStopButton = actionButton("■   Stop", false);
+        goalStopButton.setEnabled(false);
+        LinearLayout.LayoutParams goalStopParams = weightedActionParams();
+        goalStopParams.leftMargin = dp(8);
+        goalButtons.addView(goalStopButton, goalStopParams);
+        goalStopButton.setOnClickListener(v -> cancelGoal());
+        LinearLayout.LayoutParams goalButtonsParams = matchWrap();
+        goalButtonsParams.topMargin = dp(9);
+        goalCard.addView(goalButtons, goalButtonsParams);
+
+        goalStatus = styledText("READY  ·  Waiting for a goal", 10, COLOR_TEXT_MUTED, true);
+        goalStatus.setLineSpacing(dp(3), 1.0f);
+        goalStatus.setPadding(dp(2), dp(9), dp(2), 0);
+        String previousGoalResult = goalPreferences == null ? "" : goalPreferences.getString(GOAL_LAST_RESULT, "");
+        if (!previousGoalResult.isEmpty()) goalStatus.setText(previousGoalResult);
+        goalCard.addView(goalStatus, matchWrap());
 
         TextView dashboardEyebrow = styledText("DEVICE CONFIGURATION", 10, COLOR_GOLD, true);
         dashboardEyebrow.setLetterSpacing(0.16f);
@@ -288,159 +385,6 @@ public final class MainActivity extends Activity {
         scroll.addView(root);
         setContentView(scroll);
         scroll.requestApplyInsets();
-    }
-
-    private void addPhoneMindPanel(LinearLayout root) {
-        TextView eyebrow = styledText("LOCAL NEURAL INTELLIGENCE", 10, COLOR_GOLD, true);
-        eyebrow.setLetterSpacing(0.16f);
-        eyebrow.setPadding(dp(1), 0, 0, dp(7));
-        root.addView(eyebrow, matchWrap());
-
-        LinearLayout panel = new LinearLayout(this);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setPadding(dp(16), dp(15), dp(16), dp(15));
-        panel.setBackground(roundedSurface(COLOR_SURFACE, COLOR_BORDER, 18));
-        LinearLayout.LayoutParams panelParams = matchWrap();
-        panelParams.bottomMargin = dp(18);
-        root.addView(panel, panelParams);
-
-        LinearLayout header = horizontalRow();
-        TextView title = styledText("PhoneMind", 20, COLOR_GOLD_BRIGHT, true);
-        header.addView(title, new LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 1));
-        header.addView(pill("ON-DEVICE", Color.rgb(126, 207, 156),
-                Color.rgb(17, 36, 27), Color.rgb(39, 75, 53)));
-        panel.addView(header, matchWrap());
-
-        TextView description = styledText(
-                "A small neural action policy running inside Trident. It learns from confirmed phone-control tasks; no downloaded model and no cloud inference.",
-                12, COLOR_TEXT_SECONDARY, false);
-        description.setGravity(Gravity.TOP | Gravity.START);
-        description.setLineSpacing(dp(2), 1.0f);
-        description.setPadding(0, dp(7), 0, dp(9));
-        panel.addView(description, matchWrap());
-
-        phoneMindStatus = styledText("Initialising local model…", 11, COLOR_GOLD_BRIGHT, true);
-        phoneMindStatus.setGravity(Gravity.TOP | Gravity.START);
-        phoneMindStatus.setLineSpacing(dp(4), 1.0f);
-        phoneMindStatus.setPadding(0, 0, 0, dp(11));
-        panel.addView(phoneMindStatus, matchWrap());
-
-        LinearLayout actions = horizontalRow();
-        phoneMindTrainButton = actionButton("Train now", true);
-        phoneMindTrainButton.setOnClickListener(v -> runPhoneMindTraining());
-        actions.addView(phoneMindTrainButton, weightedActionParams());
-
-        phoneMindAutoButton = actionButton("Pause auto-train", false);
-        phoneMindAutoButton.setOnClickListener(v -> togglePhoneMindAutoTraining());
-        LinearLayout.LayoutParams autoParams = weightedActionParams();
-        autoParams.leftMargin = dp(8);
-        actions.addView(phoneMindAutoButton, autoParams);
-        panel.addView(actions, matchWrap());
-    }
-
-    private void refreshPhoneMindPanel() {
-        if (phoneMindStatus == null || activityDestroyed
-                || !phoneMindStatusInFlight.compareAndSet(false, true)) return;
-        try {
-            phoneMindStatusExecutor.execute(() -> {
-                JSONObject data = null;
-                String errorText = null;
-                try {
-                    data = PhoneMind.get(getApplicationContext()).status();
-                } catch (Exception error) {
-                    errorText = "PhoneMind unavailable: " + error.getClass().getSimpleName();
-                }
-                final JSONObject result = data;
-                final String failure = errorText;
-                runOnUiThread(() -> {
-                    phoneMindStatusInFlight.set(false);
-                    if (activityDestroyed || phoneMindStatus == null) return;
-                    if (result == null) {
-                        phoneMindStatus.setText(failure == null ? "PhoneMind unavailable" : failure);
-                        return;
-                    }
-                    boolean trained = result.optBoolean("trained");
-                    boolean training = result.optBoolean("trainingInProgress");
-                    String state = training ? "TRAINING IN PROGRESS"
-                            : trained ? "TRAINED  ·  v" + result.optInt("modelVersion")
-                            : "LEARNING FROM ZERO";
-                    phoneMindStatus.setText(state
-                            + "\nParameters: " + result.optInt("parameterCount")
-                            + "  ·  Checkpoint: " + result.optLong("modelBytes") + " bytes"
-                            + "\nQueued tasks: " + result.optInt("pendingTasks")
-                            + "  ·  Verified examples: " + result.optInt("pendingTransitions")
-                            + "\nLearned examples: " + result.optInt("trainedExamples")
-                            + "  ·  " + result.optString("lastTrainingStatus"));
-                    if (phoneMindTrainButton != null) {
-                        phoneMindTrainButton.setEnabled(!training);
-                        phoneMindTrainButton.setText(training ? "Training…" : "Train now");
-                    }
-                    if (phoneMindAutoButton != null) {
-                        phoneMindAutoButton.setText(result.optBoolean("autoTrainingEnabled")
-                                ? "Pause auto-train" : "Enable auto-train");
-                    }
-                });
-            });
-        } catch (RejectedExecutionException shuttingDown) {
-            phoneMindStatusInFlight.set(false);
-        }
-    }
-
-    private void runPhoneMindTraining() {
-        if (phoneMindTrainButton != null) {
-            phoneMindTrainButton.setEnabled(false);
-            phoneMindTrainButton.setText("Training…");
-        }
-        new Thread(() -> {
-            String result;
-            try {
-                JSONObject trained = PhoneMind.get(getApplicationContext()).train();
-                result = trained.optBoolean("trained")
-                        ? "Checkpoint v" + trained.optInt("modelVersion") + " promoted"
-                        : trained.optString("reason", "No checkpoint promoted");
-            } catch (Exception error) {
-                result = "Training error: " + error.getClass().getSimpleName();
-            }
-            final String message = result;
-            runOnUiThread(() -> {
-                if (activityDestroyed) return;
-                if (phoneMindTrainButton != null) {
-                    phoneMindTrainButton.setEnabled(true);
-                    phoneMindTrainButton.setText("Train now");
-                }
-                refreshPhoneMindPanel();
-                android.widget.Toast.makeText(MainActivity.this, message,
-                        android.widget.Toast.LENGTH_LONG).show();
-            });
-        }, "phonemind-manual-train").start();
-    }
-
-    private void togglePhoneMindAutoTraining() {
-        if (phoneMindAutoButton != null) phoneMindAutoButton.setEnabled(false);
-        try {
-            phoneMindStatusExecutor.execute(() -> {
-                String failure = null;
-                try {
-                    PhoneMind mind = PhoneMind.get(getApplicationContext());
-                    mind.setAutoTrainingEnabled(!mind.isAutoTrainingEnabled());
-                } catch (Exception error) {
-                    failure = "Could not change training setting";
-                }
-                final String message = failure;
-                runOnUiThread(() -> {
-                    if (activityDestroyed) return;
-                    if (phoneMindAutoButton != null) phoneMindAutoButton.setEnabled(true);
-                    if (message != null) {
-                        android.widget.Toast.makeText(MainActivity.this, message,
-                                android.widget.Toast.LENGTH_SHORT).show();
-                    }
-                    refreshPhoneMindPanel();
-                });
-            });
-        } catch (RejectedExecutionException shuttingDown) {
-            if (phoneMindAutoButton != null) phoneMindAutoButton.setEnabled(true);
-        }
     }
 
     private LinearLayout horizontalRow() {
@@ -507,110 +451,68 @@ public final class MainActivity extends Activity {
 
     private void rebuildPermissions() {
         if (list == null) return;
+        cachedAccessibilityEnabled = PermissionStatus.accessibility(this);
         list.removeAllViews();
         addSectionLabel("CONNECTION & CONTROL");
-        addPermission("Wireless debugging auto-enable",
-                "Uses the existing WRITE_SECURE_SETTINGS grant to turn Wireless debugging on and rediscover its dynamic TLS port.",
-                hasSecureSettings() ? "AVAILABLE" : "NEEDS ADB GRANT",
-                this::startLinkService);
         addPermission("Accessibility service",
-                "Reads the current UI hierarchy and performs element actions and gestures after you enable it.",
-                PermissionStatus.accessibility(this) ? "GRANTED" : "NOT ENABLED",
+                "Primary control path. Reads the visible interface and performs only the UI actions requested by the controller.",
+                cachedAccessibilityEnabled ? "ENABLED" : "NOT ENABLED",
                 () -> openSettings(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
-        addPermission("Notification listener",
-                "Optional listener service. Current implementation records only listener health and event counts, not notification contents.",
-                PermissionStatus.notifications(this) ? "GRANTED" : "NOT ENABLED",
-                () -> openSettings(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)));
-        addPermission("Device administrator",
-                "Optional screen-lock administrator only. Android asks you to approve this policy; Trident does not request password reset or device wipe privileges.",
-                PermissionStatus.deviceAdmin(this) ? "ACTIVE" : "NOT ACTIVE",
-                this::requestDeviceAdmin);
-        addSectionLabel("SYSTEM ACCESS");
-        addPermission("Display over other apps",
-                "Allows a future compact control overlay.",
-                PermissionStatus.overlay(this) ? "GRANTED" : "NOT GRANTED",
-                () -> openPackageSetting(Settings.ACTION_MANAGE_OVERLAY_PERMISSION));
+        boolean wirelessEnabled = false;
+        try { wirelessEnabled = Settings.Global.getInt(getContentResolver(), "adb_wifi_enabled", 0) == 1; }
+        catch (Exception ignored) { }
+        addPermission("Wireless debugging",
+                "Android's paired Wireless debugging transport. The current state is read from Android.",
+                wirelessEnabled ? "ON" : "OFF",
+                () -> openSettings(new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)));
+        addPermission("Secure settings access",
+                "Required only when Trident must switch Wireless debugging on or off. Android does not grant this through a normal app permission prompt.",
+                hasSecureSettings() ? "GRANTED" : "ADB GRANT REQUIRED",
+                () -> openSettings(new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)));
+        addPermission("Trident local bridge",
+                "Loopback-only service used by Phone Control MCP.",
+                BridgeState.localBridgeListening ? "RUNNING" : "STARTING / STOPPED",
+                this::startLinkService);
+        addPermission("Termux reconnect listener",
+                "Local listener that runs the paired ADB reconnect helper.",
+                BridgeState.termuxListenerReachable ? "RUNNING" : "NOT RUNNING",
+                () -> android.widget.Toast.makeText(this,
+                        BridgeState.termuxListenerReachable ? "Termux listener is responding" : "Open Termux once, then tap Reconnect",
+                        android.widget.Toast.LENGTH_LONG).show());
+        addSectionLabel("FILES & NOTIFICATIONS");
         addPermission("All files access",
-                "Optional broad storage access. Screenshot capture remains RAM-only and does not require this access.",
-                PermissionStatus.allFiles(this) ? "GRANTED" : "NOT GRANTED",
-                () -> openPackageSetting(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION));
-        addPermission("Modify system settings",
-                "Special access for supported system settings changes.",
-                PermissionStatus.writeSettings(this) ? "GRANTED" : "NOT GRANTED",
-                () -> openPackageSetting(Settings.ACTION_MANAGE_WRITE_SETTINGS));
-        addPermission("Install unknown apps",
-                "Allows this app to request installation of a locally supplied APK; Android still displays its installer confirmation.",
-                PermissionStatus.installPackages(this) ? "GRANTED" : "NOT GRANTED",
-                () -> openPackageSetting(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES));
-        addPermission("Usage access",
-                "Allows app-usage state and foreground-application context.",
-                PermissionStatus.usageAccess(this) ? "GRANTED" : "NOT GRANTED",
-                () -> openSettings(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)));
-        addPermission("Alarms & reminders",
-                "Optional exact-alarm access for scheduled background maintenance.",
-                PermissionStatus.exactAlarms(this) ? "GRANTED / NOT REQUIRED" : "NOT GRANTED",
-                () -> openPackageSetting(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM));
+                "Allows Trident to read and open files in shared device storage. Android manages this special access separately.",
+                Build.VERSION.SDK_INT < 30 ? "ANDROID 11+ REQUIRED"
+                        : (PermissionStatus.allFilesAccess(this) ? "GRANTED" : "NOT GRANTED"),
+                this::openAllFilesAccessSettings);
+        addPermission("Notification listener",
+                "Lets Trident read currently active notifications and expose them to Phone Control MCP.",
+                PermissionStatus.notificationListenerEnabled(this) ? "GRANTED" : "NOT GRANTED",
+                this::openNotificationListenerSettings);
+
+        addSectionLabel("OPTIONAL RELIABILITY ACCESS");
+        addPermission("Foreground notifications",
+                "Allows Android to show the persistent link-service notification.",
+                PermissionStatus.hasPermission(this, "android.permission.POST_NOTIFICATIONS")
+                        ? "GRANTED" : "NOT GRANTED",
+                this::requestBaselineRuntimePermissions);
         addPermission("Battery optimization",
-                "Requests exemption so the long-running ADB link service is less likely to be stopped by Doze.",
+                "Allowing background activity helps Android keep the link service alive; OEM battery controls may still apply.",
                 PermissionStatus.batteryExempt(this) ? "UNRESTRICTED" : "OPTIMIZED",
                 this::requestBatteryExemption);
-        addPermission("Unrestricted background data",
-                "Opens Android's per-app background-data exception page.",
-                backgroundDataText(),
-                () -> openPackageSetting("android.settings.IGNORE_BACKGROUND_DATA_RESTRICTIONS_SETTINGS"));
-        addPermission("Media management",
-                "Optional MANAGE_MEDIA special access. Not needed for transient screenshot capture.",
-                PermissionStatus.mediaManagement(this) ? "GRANTED / NOT REQUIRED" : "NOT GRANTED",
-                () -> openPackageSetting(Settings.ACTION_REQUEST_MANAGE_MEDIA));
-        addSectionLabel("NETWORK & HARDWARE");
-        addPermission("Wi-Fi controls",
-                "Android 10+ restricts direct third-party Wi-Fi toggling. Use system settings; Trident can manage the Wireless debugging toggle with its existing secure-settings grant.",
-                PermissionStatus.wifiEnabled(this) ? "WI-FI ON" : "WI-FI OFF",
-                () -> openSettings(new Intent(Settings.ACTION_WIFI_SETTINGS)));
-        addPermission("Picture-in-picture",
-                "PiP is an activity capability, not a special permission. The main dashboard supports compact status mode.",
-                PermissionStatus.pipSupported(this) ? "SUPPORTED" : "NOT SUPPORTED BY SYSTEM",
-                this::enterCompactMode);
-        addPermission("Bluetooth access",
-                "Optional Bluetooth discovery and connection permissions for future phone/peripheral control.",
-                PermissionStatus.bluetoothHardware(this)
-                        ? (PermissionStatus.bluetoothPermissions(this) ? "GRANTED" : "PERMISSION REQUIRED")
-                        : "NO BLUETOOTH HARDWARE",
-                this::requestBaselineRuntimePermissions);
-        addPermission("NFC capability",
-                "NFC permission is granted at install time. Hardware availability is checked separately.",
-                PermissionStatus.nfcHardware(this)
-                        ? (PermissionStatus.hasPermission(this, "android.permission.NFC") ? "PERMISSION GRANTED · HARDWARE AVAILABLE" : "PERMISSION NOT GRANTED")
-                        : "NO NFC HARDWARE FOUND",
-                () -> openSettings(new Intent(Settings.ACTION_NFC_SETTINGS)));
-        addSectionLabel("DEVICE CAPABILITIES");
-        addPermission("Registered accounts access",
-                "Optional Android account-list access, requested only through the normal runtime permission prompt.",
-                PermissionStatus.accountsPermission(this) ? "GRANTED" : "NOT GRANTED",
-                this::requestBaselineRuntimePermissions);
-        addPermission("Camera / flashlight access",
-                "Runtime camera permission required by Android's flashlight API. Availability depends on the phone's camera flash hardware.",
-                PermissionStatus.cameraFlashAvailable(this)
-                        ? (PermissionStatus.cameraPermission(this) ? "GRANTED" : "PERMISSION REQUIRED")
-                        : "NO CAMERA FLASH HARDWARE",
-                this::requestBaselineRuntimePermissions);
-        addPermission("Biometric hardware",
-                "Biometric prompt is user-confirmed per operation; hardware availability is detected.",
-                PermissionStatus.biometricAvailable(this) ? "HARDWARE AVAILABLE" : "NO BIOMETRIC FEATURE FOUND",
-                () -> openSettings(new Intent(Settings.ACTION_SECURITY_SETTINGS)));
-        addPermission("Background startup",
-                "Boot and app-update receivers are registered. OEM auto-start settings may still need to be enabled manually.",
-                "RECEIVER REGISTERED",
-                () -> openSettings(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        Uri.parse("package:" + getPackageName()))));
-        addPermission("Notifications permission",
-                "Allows the persistent foreground-service notification to be shown normally.",
-                PermissionStatus.hasPermission(this, "android.permission.POST_NOTIFICATIONS") ? "GRANTED" : "NOT GRANTED",
-                this::requestBaselineRuntimePermissions);
-        addPermission("Nearby Wi-Fi devices",
-                "Runtime permission used by modern Android Wi-Fi service discovery.",
-                PermissionStatus.hasPermission(this, "android.permission.NEARBY_WIFI_DEVICES") ? "GRANTED" : "NOT GRANTED",
-                this::requestBaselineRuntimePermissions);
+        if (Build.VERSION.SDK_INT >= 33) {
+            addPermission("Nearby Wi-Fi devices",
+                    "Used by Android's local Wireless debugging service discovery.",
+                    PermissionStatus.hasPermission(this, "android.permission.NEARBY_WIFI_DEVICES")
+                            ? "GRANTED" : "NOT GRANTED",
+                    this::requestBaselineRuntimePermissions);
+        } else {
+            addPermission("Location for Wi-Fi discovery",
+                    "Required by some older Android versions for local network service discovery.",
+                    PermissionStatus.hasPermission(this, "android.permission.ACCESS_FINE_LOCATION")
+                            ? "GRANTED" : "NOT GRANTED",
+                    this::requestBaselineRuntimePermissions);
+        }
     }
 
     @SuppressWarnings("deprecation")
@@ -726,18 +628,9 @@ public final class MainActivity extends Activity {
                 + "\nADB  " + endpoint
                 + "\nTERMUX ADB  " + (BridgeState.adbClientConnected ? "CONNECTED"
                         : (BridgeState.adbClientMessage.isEmpty() ? "NOT CHECKED" : BridgeState.adbClientMessage))
-                + "\nACCESSIBILITY " + (PermissionStatus.accessibility(this) ? "ON" : "OFF")
-                + "  ·  NOTIFY " + (PermissionStatus.notifications(this) ? "ON" : "OFF")
+                + "\nACCESSIBILITY " + (cachedAccessibilityEnabled ? "ON" : "OFF")
+                + "  ·  TERMUX " + (BridgeState.termuxListenerReachable ? "ON" : "OFF")
                 + (reconnectNotice.isEmpty() ? "" : "\n" + reconnectNotice);
-    }
-
-    private String backgroundDataText() {
-        android.net.ConnectivityManager cm = (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
-        if (cm == null) return "UNKNOWN";
-        int state = cm.getRestrictBackgroundStatus();
-        if (state == android.net.ConnectivityManager.RESTRICT_BACKGROUND_STATUS_DISABLED) return "NOT RESTRICTED";
-        if (state == android.net.ConnectivityManager.RESTRICT_BACKGROUND_STATUS_WHITELISTED) return "WHITELISTED";
-        return "RESTRICTED";
     }
 
     private boolean hasSecureSettings() {
@@ -754,35 +647,30 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission("android.permission.NEARBY_WIFI_DEVICES") != PackageManager.PERMISSION_GRANTED) {
             needed.add("android.permission.NEARBY_WIFI_DEVICES");
-        }
-        if (Build.VERSION.SDK_INT >= 31) {
-            if (checkSelfPermission("android.permission.BLUETOOTH_CONNECT") != PackageManager.PERMISSION_GRANTED) {
-                needed.add("android.permission.BLUETOOTH_CONNECT");
-            }
-            if (checkSelfPermission("android.permission.BLUETOOTH_SCAN") != PackageManager.PERMISSION_GRANTED) {
-                needed.add("android.permission.BLUETOOTH_SCAN");
-            }
-        }
-        if (checkSelfPermission("android.permission.GET_ACCOUNTS") != PackageManager.PERMISSION_GRANTED) {
-            needed.add("android.permission.GET_ACCOUNTS");
-        }
-        if (checkSelfPermission("android.permission.CAMERA") != PackageManager.PERMISSION_GRANTED) {
-            needed.add("android.permission.CAMERA");
-        }
-        if (checkSelfPermission("android.permission.ACCESS_FINE_LOCATION") != PackageManager.PERMISSION_GRANTED) {
+        } else if (Build.VERSION.SDK_INT >= 29 && Build.VERSION.SDK_INT < 33
+                && checkSelfPermission("android.permission.ACCESS_FINE_LOCATION") != PackageManager.PERMISSION_GRANTED) {
             needed.add("android.permission.ACCESS_FINE_LOCATION");
         }
         if (!needed.isEmpty()) requestPermissions(needed.toArray(new String[0]), 701);
     }
 
-    private void requestDeviceAdmin() {
-        ComponentName receiver = new ComponentName(this, TridentAdminReceiver.class);
-        Intent intent = new Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN);
-        intent.putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, receiver);
-        intent.putExtra(DevicePolicyManager.EXTRA_ADD_EXPLANATION,
-                "Optional Trident administrator access. Only the force-lock policy is requested.");
-        try { startActivity(intent); }
-        catch (Exception e) { openSettings(new Intent(Settings.ACTION_SECURITY_SETTINGS)); }
+    private void openAllFilesAccessSettings() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            Intent appAccess = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+            appAccess.setData(Uri.parse("package:" + getPackageName()));
+            try { startActivity(appAccess); return; }
+            catch (Exception ignored) { }
+            openSettings(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+        } else {
+            openSettings(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + getPackageName())));
+        }
+    }
+
+    private void openNotificationListenerSettings() {
+        Intent intent = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
+        intent.putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+        openSettings(intent);
     }
 
     private void requestBatteryExemption() {
@@ -873,6 +761,304 @@ public final class MainActivity extends Activity {
         handler.postDelayed(clearReconnectNotice, success ? 4500L : 9000L);
     }
 
+
+    private void submitGoal() {
+        if (goalRequestBusy || !activeGoalId.isEmpty() || activityDestroyed) return;
+        final String goal = goalInput == null ? "" : goalInput.getText().toString().trim();
+        if (goal.isEmpty()) {
+            android.widget.Toast.makeText(this, "Enter a phone goal first", android.widget.Toast.LENGTH_SHORT).show();
+            return;
+        }
+        goalRequestBusy = true;
+        setGoalUi(true, "STARTING  ·  CONNECTING TO PHONE CONTROL MCP");
+        goalExecutor.execute(() -> {
+            try {
+                JSONObject body = new JSONObject()
+                        .put("goal", goal)
+                        .put("maxSteps", 0)
+                        .put("maxDurationMs", 0)
+                        .put("reasoningEffort", goalReasoningEffort)
+                        .put("contentMode", goalContentMode);
+                JSONObject response = goalApiRequest("POST", "/v1/goals", body);
+                final String taskId = response.optString("taskId", "");
+                if (taskId.isEmpty()) throw new IllegalStateException("PCM did not return a task ID");
+                activeGoalId = taskId;
+                goalPreferences.edit().putString(GOAL_ACTIVE_ID, taskId).commit();
+                handler.post(() -> {
+                    if (activityDestroyed) return;
+                    activeGoalId = taskId;
+                    goalRequestBusy = false;
+                    setGoalUi(true, "RUNNING  ·  PCM IS EXECUTING YOUR GOAL");
+                    handler.postDelayed(this::pollGoalStatus, 700L);
+                });
+            } catch (Exception error) {
+                handler.post(() -> {
+                    goalRequestBusy = false;
+                    setGoalUi(false, "COULD NOT START  ·  " + shortGoalError(error));
+                });
+            }
+        });
+    }
+
+
+    private void restoreActiveGoal() {
+        if (activityDestroyed || goalRequestBusy || !activeGoalId.isEmpty()) return;
+        goalRequestBusy = true;
+        goalExecutor.execute(() -> {
+            try {
+                JSONObject response = goalApiRequest("GET", "/v1/goals/active", null);
+                JSONObject task = response.optJSONObject("task");
+                final String taskId = task == null ? "" : task.optString("taskId", "");
+                if (taskId.isEmpty()) {
+                    JSONObject recent = goalApiRequest("GET", "/v1/goals/recent?limit=1", null);
+                    org.json.JSONArray tasks = recent.optJSONArray("tasks");
+                    JSONObject latest = tasks == null ? null : tasks.optJSONObject(0);
+                    JSONObject result = latest == null ? null : latest.optJSONObject("result");
+                    final String previous = result == null ? "" : result.optString("summary", "");
+                    final String state = latest == null ? "" : latest.optString("status", "");
+                    final String message = previous.isEmpty() ? "" :
+                            (("completed".equals(state) ? "✓  " : "!  ") + previous);
+                    if (!message.isEmpty()) goalPreferences.edit().putString(GOAL_LAST_RESULT, message).apply();
+                    handler.post(() -> {
+                        goalRequestBusy = false;
+                        if (activityDestroyed || message.isEmpty()) return;
+                        setGoalUi(false, message);
+                    });
+                    return;
+                }
+                goalPreferences.edit().putString(GOAL_ACTIVE_ID, taskId).commit();
+                handler.post(() -> {
+                    goalRequestBusy = false;
+                    if (activityDestroyed) return;
+                    activeGoalId = taskId;
+                    setGoalUi(true, "RECONNECTED  ·  GOAL STILL RUNNING");
+                    handler.postDelayed(this::pollGoalStatus, 250L);
+                });
+            } catch (Exception ignored) {
+                handler.post(() -> goalRequestBusy = false);
+            }
+        });
+    }
+
+    private void pollGoalStatus() {
+        if (activityDestroyed || activeGoalId.isEmpty() || goalPollInFlight) return;
+        final String taskId = activeGoalId;
+        goalPollInFlight = true;
+        goalExecutor.execute(() -> {
+            try {
+                JSONObject response = goalApiRequest("GET", "/v1/goals/" + taskId, null);
+                final String state = response.optString("status", "running");
+                final String phase = response.optString("phase", state).toUpperCase(java.util.Locale.ROOT);
+                final JSONObject result = response.optJSONObject("result");
+                final boolean terminal = "completed".equals(state) || "blocked".equals(state)
+                        || "cancelled".equals(state) || "failed".equals(state);
+                final String summary = result == null ? "Task finished." : result.optString("summary", "Task finished.");
+                final int actions = result == null ? 0 : result.optInt("actionCount", 0);
+                final long elapsed = result == null ? 0L : result.optLong("elapsedMs", 0L);
+                final String question = result == null ? "" : result.optString("needsUserInput", "");
+                final String finalLine = summary + (question.isEmpty() ? "" : "  ·  " + question)
+                        + "  ·  " + actions + " actions  ·  " + (elapsed / 1000L) + "s";
+                if (terminal) {
+                    String persisted = ("completed".equals(state) ? "✓  " : "!  ") + finalLine;
+                    goalPreferences.edit().remove(GOAL_ACTIVE_ID).putString(GOAL_LAST_RESULT, persisted).commit();
+                }
+                handler.post(() -> {
+                    goalPollInFlight = false;
+                    if (activityDestroyed || !taskId.equals(activeGoalId)) return;
+                    if (terminal) {
+                        activeGoalId = "";
+                        setGoalUi(false, ("completed".equals(state) ? "✓  " : "!  ") + finalLine);
+                    } else {
+                        String visiblePhase = "OBSERVING".equals(phase) ? "READING PHONE"
+                                : "PLANNING".equals(phase) ? "DECIDING ACTION"
+                                : "EXECUTING".equals(phase) ? "EXECUTING ACTIONS"
+                                : "VERIFYING".equals(phase) ? "VERIFYING RESULT" : "WORKING";
+                        setGoalUi(true, visiblePhase + "  ·  GOAL RUNNING");
+                        handler.postDelayed(this::pollGoalStatus, 850L);
+                    }
+                });
+            } catch (Exception error) {
+                final boolean sessionMissing = error != null && error.getMessage() != null
+                        && error.getMessage().contains("GOAL_NOT_FOUND");
+                if (sessionMissing) {
+                    goalPreferences.edit().remove(GOAL_ACTIVE_ID).commit();
+                }
+                handler.post(() -> {
+                    goalPollInFlight = false;
+                    if (activityDestroyed || !taskId.equals(activeGoalId)) return;
+                    if (sessionMissing) {
+                        activeGoalId = "";
+                        setGoalUi(false, "!  GOAL SESSION ENDED  ·  RESULT IS NO LONGER AVAILABLE");
+                    } else {
+                        setGoalUi(true, "RECONNECTING TO GOAL SESSION");
+                        handler.postDelayed(this::pollGoalStatus, 1500L);
+                    }
+                });
+            }
+        });
+    }
+
+    private void cancelGoal() {
+        if (activeGoalId.isEmpty() || goalRequestBusy) return;
+        final String taskId = activeGoalId;
+        goalRequestBusy = true;
+        setGoalUi(true, "STOPPING  ·  WAITING FOR PCM");
+        goalExecutor.execute(() -> {
+            try {
+                goalApiRequest("POST", "/v1/goals/" + taskId + "/cancel", new JSONObject());
+                handler.post(() -> {
+                    goalRequestBusy = false;
+                    if (!activityDestroyed) {
+                        setGoalUi(true, "STOP REQUESTED  ·  CLEANING UP");
+                        handler.postDelayed(this::pollGoalStatus, 250L);
+                    }
+                });
+            } catch (Exception error) {
+                handler.post(() -> {
+                    goalRequestBusy = false;
+                    if (!activityDestroyed) setGoalUi(true, "STOP REQUEST FAILED  ·  " + shortGoalError(error));
+                });
+            }
+        });
+    }
+
+    private void setGoalUi(boolean running, String message) {
+        if (goalStatus != null) goalStatus.setText(message);
+        if (goalRunButton != null) {
+            goalRunButton.setEnabled(!running);
+            goalRunButton.setText(running ? "●   Running…" : "▶   Run goal");
+        }
+        if (goalStopButton != null) goalStopButton.setEnabled(running && !activeGoalId.isEmpty());
+        if (goalInput != null) goalInput.setEnabled(!running);
+        if (goalReasoningButton != null) goalReasoningButton.setEnabled(!running);
+        if (goalContentModeButton != null) goalContentModeButton.setEnabled(!running);
+    }
+
+    private int effortIndex(String value) {
+        String[] values = {"none", "low", "medium", "high", "xhigh", "max"};
+        for (int i = 0; i < values.length; i++) if (values[i].equals(value)) return i;
+        return -1;
+    }
+
+    private int contentModeIndex(String value) {
+        String[] values = {"auto", "fast", "long"};
+        for (int i = 0; i < values.length; i++) if (values[i].equals(value)) return i;
+        return -1;
+    }
+
+    private void showReasoningEffortDialog() {
+        String[] values = {"none", "low", "medium", "high", "xhigh", "max"};
+        String[] labels = {
+                "None  ·  minimum reasoning",
+                "Low  ·  fast everyday automation",
+                "Medium  ·  balanced planning",
+                "High  ·  complex tasks",
+                "XHigh  ·  deep research and long tasks",
+                "Max  ·  maximum reasoning"
+        };
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("GPT-6-Luna thinking effort")
+                .setSingleChoiceItems(labels, Math.max(0, effortIndex(goalReasoningEffort)), (dialog, which) -> {
+                    goalReasoningEffort = values[which];
+                    goalPreferences.edit().putString(GOAL_REASONING_EFFORT, goalReasoningEffort).apply();
+                    updateGoalModeUi();
+                    dialog.dismiss();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void showContentModeDialog() {
+        String[] values = {"auto", "fast", "long"};
+        String[] labels = {
+                "Auto  ·  detect when detailed text is needed",
+                "Fast UI  ·  compact action JSON only",
+                "Long text  ·  compose a detailed prompt or message"
+        };
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Output mode")
+                .setSingleChoiceItems(labels, Math.max(0, contentModeIndex(goalContentMode)), (dialog, which) -> {
+                    goalContentMode = values[which];
+                    goalPreferences.edit().putString(GOAL_CONTENT_MODE, goalContentMode).apply();
+                    updateGoalModeUi();
+                    dialog.dismiss();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void updateGoalModeUi() {
+        if (goalReasoningButton != null) {
+            String label = goalReasoningEffort.equals("xhigh") ? "XHIGH" : goalReasoningEffort.toUpperCase(java.util.Locale.ROOT);
+            goalReasoningButton.setText("THINKING · " + label);
+        }
+        if (goalContentModeButton != null) {
+            String label = goalContentMode.equals("long") ? "LONG TEXT" : goalContentMode.toUpperCase(java.util.Locale.ROOT);
+            goalContentModeButton.setText("OUTPUT · " + label);
+        }
+        if (goalModeHint != null) {
+            String hint = goalContentMode.equals("fast")
+                    ? "FAST UI sends compact action JSON only. No screen descriptions."
+                    : goalContentMode.equals("long")
+                    ? "LONG TEXT composes detailed prompts/messages inside the app's text field."
+                    : "AUTO keeps screen actions compact and expands only when a detailed prompt or message is needed.";
+            goalModeHint.setText(hint);
+        }
+    }
+
+    private String shortGoalError(Exception error) {
+        String message = error == null ? "Unknown error" : error.getMessage();
+        if (message == null || message.trim().isEmpty()) message = error.getClass().getSimpleName();
+        return message.replaceAll("[\\r\\n]+", " ").trim().substring(0,
+                Math.min(120, message.replaceAll("[\\r\\n]+", " ").trim().length()));
+    }
+
+    private JSONObject goalApiRequest(String method, String path, JSONObject body) throws Exception {
+        HttpURLConnection connection = null;
+        try {
+            URL url = new URL("http://127.0.0.1:18767" + path);
+            connection = (HttpURLConnection) url.openConnection();
+            connection.setRequestMethod(method);
+            connection.setConnectTimeout(1800);
+            connection.setReadTimeout(3500);
+            connection.setRequestProperty("Accept", "application/json");
+            String controlToken = ControlTokenStore.read(this);
+            if (controlToken.isEmpty()) {
+                throw new IllegalStateException("Run trident-companion/scripts/install.sh from Termux to pair this app.");
+            }
+            connection.setRequestProperty("X-Trident-Token", controlToken);
+            connection.setRequestProperty("Cache-Control", "no-store");
+            if (body != null) {
+                byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+                connection.setDoOutput(true);
+                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                connection.setFixedLengthStreamingMode(bytes.length);
+                try (OutputStream output = connection.getOutputStream()) {
+                    output.write(bytes);
+                    output.flush();
+                }
+            }
+            int code = connection.getResponseCode();
+            InputStream stream = code >= 200 && code < 300
+                    ? connection.getInputStream() : connection.getErrorStream();
+            StringBuilder text = new StringBuilder();
+            if (stream != null) {
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) text.append(line);
+                }
+            }
+            JSONObject response = new JSONObject(text.toString());
+            if (code < 200 || code >= 300 || !response.optBoolean("ok", false)) {
+                throw new IllegalStateException(response.optString("message",
+                        response.optString("error", "PCM goal service returned HTTP " + code)));
+            }
+            return response;
+        } finally {
+            if (connection != null) connection.disconnect();
+        }
+    }
+
     private Button button(String label) {
         return actionButton(label, false);
     }
@@ -888,16 +1074,19 @@ public final class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
-        rebuildPermissions();
+        if (initialResumePending) initialResumePending = false;
+        else rebuildPermissions();
         handler.removeCallbacks(refresh);
         handler.post(refresh);
+        if (!activeGoalId.isEmpty()) handler.postDelayed(this::pollGoalStatus, 250L);
+        else handler.postDelayed(this::restoreActiveGoal, 650L);
     }
 
     @Override protected void onDestroy() {
         activityDestroyed = true;
         handler.removeCallbacksAndMessages(null);
         reconnectInFlight = false;
-        phoneMindStatusExecutor.shutdownNow();
+        goalExecutor.shutdownNow();
         super.onDestroy();
     }
 

@@ -8,18 +8,13 @@ COMPILE_SDK_VERSION="${TRIDENT_COMPILE_SDK_VERSION:-36}"
 BUILD_TOOLS="$SDK_ROOT/build-tools/$BUILD_TOOLS_VERSION"
 ANDROID_JAR="$SDK_ROOT/platforms/android-$COMPILE_SDK_VERSION/android.jar"
 
-# Keep signing material and the local bridge token outside the source project.
-CONFIG_DIR="${TRIDENT_CONFIG_DIR:-$HOME/.config/trident-adb-smart}"
-KEYSTORE="${TRIDENT_KEYSTORE:-$CONFIG_DIR/release.jks}"
-KEY_PASS_FILE="${TRIDENT_KEY_PASS_FILE:-$CONFIG_DIR/release.pass}"
-CONTROL_TOKEN_FILE="${TRIDENT_CONTROL_TOKEN_FILE:-$CONFIG_DIR/control-token}"
+# Release signing identity stays outside the source project.
+# The per-install bridge token is provisioned at install time and is never compiled into the APK.
+CONFIG_DIR="$HOME/.config/trident-adb-smart"
+KEYSTORE="$CONFIG_DIR/release.jks"
+KEY_PASS_FILE="$CONFIG_DIR/release.pass"
 umask 077
 mkdir -p "$CONFIG_DIR"
-if [[ ! -f "$CONTROL_TOKEN_FILE" ]]; then
-  python3 -c 'import secrets; print(secrets.token_urlsafe(48))' > "$CONTROL_TOKEN_FILE"
-fi
-CONTROL_TOKEN="$(tr -d '\r\n' < "$CONTROL_TOKEN_FILE")"
-[[ "$CONTROL_TOKEN" =~ ^[A-Za-z0-9_-]{32,128}$ ]] || { echo "Invalid local Trident control token." >&2; exit 2; }
 if [[ ! -f "$KEYSTORE" ]]; then
   command -v keytool >/dev/null 2>&1 || { echo "Install OpenJDK 21 (keytool) to create a local signing key." >&2; exit 2; }
   STORE_PASS="$(python3 -c 'import secrets; print(secrets.token_urlsafe(36))')"
@@ -36,7 +31,6 @@ if [[ "$(wc -l < "$KEY_PASS_FILE")" -lt 2 ]]; then
   printf '%s\n%s\n' "$STORE_PASS" "$STORE_PASS" > "$KEY_PASS_FILE"
   chmod 600 "$KEY_PASS_FILE"
 fi
-[[ -r "$CONTROL_TOKEN_FILE" ]] || { echo "Local control token is not readable." >&2; exit 2; }
 
 MANIFEST="$ROOT/app/src/main/AndroidManifest.xml"
 JAVA_ROOT="$ROOT/app/src/main/java"
@@ -55,16 +49,8 @@ TARGET_SDK_VERSION="$(sed -n 's/.*android:targetSdkVersion="\([^"]*\)".*/\1/p' "
 (( TARGET_SDK_VERSION <= COMPILE_SDK_VERSION )) || { echo "targetSdkVersion ($TARGET_SDK_VERSION) exceeds compile SDK ($COMPILE_SDK_VERSION)" >&2; exit 2; }
 
 rm -rf "$WORK"
-mkdir -p "$WORK/classes" "$WORK/dex" "$WORK/generated/dev/trident/adbsmart" "$DIST"
-cat > "$WORK/generated/dev/trident/adbsmart/LocalBuildConfig.java" <<EOF
-package dev.trident.adbsmart;
-final class LocalBuildConfig {
-    static final String TERMUX_CONTROL_TOKEN = "$CONTROL_TOKEN";
-    private LocalBuildConfig() {}
-}
-EOF
+mkdir -p "$WORK/classes" "$WORK/dex" "$DIST"
 find "$JAVA_ROOT" -name '*.java' -print > "$WORK/java-sources.txt"
-printf '%s\n' "$WORK/generated/dev/trident/adbsmart/LocalBuildConfig.java" >> "$WORK/java-sources.txt"
 [[ -s "$WORK/java-sources.txt" ]] || { echo "No Java source files found" >&2; exit 2; }
 
 echo "[1/6] Compile Java sources"
@@ -96,8 +82,7 @@ echo "[6/6] Verify signature and package"
 "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$OUT"
 "$BUILD_TOOLS/aapt" dump badging "$OUT" | grep -E "^package:|^sdkVersion:|^targetSdkVersion:|^provides-component:"
 
-# Private signing files and the generated token are never copied into the source tree.
-chmod 600 "$CONTROL_TOKEN_FILE"
+# The APK contains no Termux control token; install.sh provisions one per device.
 
 echo "COMPILE_SDK: $COMPILE_SDK_VERSION"
 echo "TARGET_SDK: $TARGET_SDK_VERSION"

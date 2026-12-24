@@ -1,101 +1,49 @@
-# Configuring a vision provider
+# OpenAI Codex vision provider
 
-Phone Control MCP separates Android control from screen interpretation. `phone_visual_understanding` sends an in-memory screenshot to the provider selected by the phone owner. The default is NVIDIA NIM, but no provider is mandatory.
+Phone Control MCP uses a lightweight Codex-compatible OAuth client implemented directly in Node.js. It signs in with the user's ChatGPT account through the Codex OAuth flow and sends text and screenshot requests to the Codex Responses backend. It does not install Codex CLI, a Python runtime, an SDK, or a local model.
 
-## Compatibility contract
+The MCP remains a phone-control tool server: the MCP host/assistant owns task planning and selects phone actions. The optional `phone_visual_understanding` tool uses the selected Codex model to interpret a screenshot or Accessibility hierarchy.
 
-The endpoint must support an OpenAI-compatible `POST /v1/chat/completions` request with:
+## Connect the ChatGPT account
 
-- `model` set to the chosen model identifier.
-- `messages` containing text and an `image_url` data URL (base64 JPEG).
-- `stream=true` for server-sent event responses, or `stream=false` for a normal JSON response.
-- A response containing `choices[0].message.content` as text (or an array of text parts).
+1. Start or restart the MCP server after updating it.
+2. Call `phone_chatgpt_connect` from the MCP host.
+3. Complete the Codex sign-in in Chrome and approve the requested account permissions.
+4. Return to the MCP host and call `phone_chatgpt_status`; confirm `codexEnabled: true`.
+5. Call `phone_chatgpt_models` to retrieve the visible model catalogue.
+6. Call `phone_visual_understanding` to verify screenshot analysis.
 
-Some vendors offer vision but use a different request/response schema. Those endpoints are not directly compatible unless accessed through an OpenAI-compatible gateway or adapter. This MCP does not silently translate proprietary vendor APIs.
+The OAuth request uses PKCE and the Codex client registration. It listens on the registered local callback `http://localhost:1455/auth/callback`, with port `1457` as the fallback if 1455 is already occupied. No separate OpenAI Platform API key is required.
 
-## Environment settings
+## Model selection
 
-Set these in the MCP host's protected environment/secret store. Restart the MCP process after changing them.
+Models are retrieved from the signed-in account through:
 
-| Variable | Meaning | Default |
-|---|---|---|
-| `PHONE_CONTROL_VISION_PROVIDER` | Display name for the selected provider | `NVIDIA NIM` |
-| `PHONE_CONTROL_VISION_API_URL` | Full chat-completions endpoint URL | NVIDIA NIM endpoint |
-| `PHONE_CONTROL_VISION_MODEL` | Provider's vision-capable model ID | `nvidia/nemotron-3.5-super-vl-120b-a12b` |
-| `PHONE_CONTROL_VISION_API_KEY` | User's API key | unset |
-| `PHONE_CONTROL_VISION_AUTH_HEADER` | Header containing the key | `authorization` |
-| `PHONE_CONTROL_VISION_AUTH_SCHEME` | Prefix before the key, usually `Bearer` | `Bearer` |
-| `PHONE_CONTROL_VISION_AUTH_MODE` | `required` or `none` | `required` |
-| `PHONE_CONTROL_VISION_STREAM` | `true` or `false` | `true` |
-| `PHONE_CONTROL_VISION_TIMEOUT_MS` | Request deadline, 1,000–300,000 ms | `90000` |
-| `PHONE_CONTROL_VISION_EXTRA_HEADERS_JSON` | Optional JSON object of extra headers | `{}` |
-| `PHONE_CONTROL_VISION_EXTRA_BODY_JSON` | Optional JSON object of model/provider options | `{}` |
-| `PHONE_CONTROL_VISION_SECRET_FILES` | Optional path-delimited list of JSON secret files | unset |
+- `GET https://chatgpt.com/backend-api/codex/models?client_version=<Codex version>`
+- `POST https://chatgpt.com/backend-api/codex/responses`
 
-Secret files may contain one of `api_key`, `apiKey`, or `key`. The legacy `nvidia-nim` field remains accepted. Credentials are never included in `phone_vision_status` output. The legacy `NVIDIA_API_KEY` environment variable is used only when the default NVIDIA endpoint is selected.
+Only models marked visible in the account catalogue are exposed. Phone Control MCP is explicitly pinned to `gpt-6-luna`. GPT-5.6-Luna may appear in the available-model catalogue, but the inference client rejects attempts to select it. If GPT-6-Luna is unavailable, it returns an explicit error instead of falling back to another model.
 
-The extra body object can add fields such as `temperature`, `max_tokens`, `top_p`, `response_format`, or provider-specific fields. The MCP always controls `model`, `messages`, and `stream` so that the selected model receives the intended screenshot and task.
+The provider advertises Codex client compatibility version `0.179.0` by default because the account model catalogue may require a minimum client version for newer models. To override it, set `PHONE_CONTROL_CODEX_VERSION`. This is a protocol-version setting; it does not download or install Codex CLI.
 
-## Examples
+Restart the MCP server after changing model or version settings. The model catalogue's visibility does not guarantee that every model is currently enabled for inference; the backend's actual response is authoritative. PCM does not silently switch to another model after an inference error.
 
-### NVIDIA NIM (default)
+## What the provider sends
 
-```text
-PHONE_CONTROL_VISION_PROVIDER=NVIDIA NIM
-PHONE_CONTROL_VISION_API_URL=https://integrate.api.nvidia.com/v1/chat/completions
-PHONE_CONTROL_VISION_MODEL=nvidia/nemotron-3.5-super-vl-120b-a12b
-PHONE_CONTROL_VISION_API_KEY=your-nvidia-key
-PHONE_CONTROL_VISION_AUTH_HEADER=authorization
-PHONE_CONTROL_VISION_AUTH_SCHEME=Bearer
-```
-
-### Another hosted OpenAI-compatible provider
-
-```text
-PHONE_CONTROL_VISION_PROVIDER=My vision provider
-PHONE_CONTROL_VISION_API_URL=https://api.provider.example/v1/chat/completions
-PHONE_CONTROL_VISION_MODEL=provider-vision-model-id
-PHONE_CONTROL_VISION_API_KEY=your-provider-key
-PHONE_CONTROL_VISION_AUTH_HEADER=authorization
-PHONE_CONTROL_VISION_AUTH_SCHEME=Bearer
-PHONE_CONTROL_VISION_STREAM=false
-```
-
-Replace the example host and model with values from the provider's own API documentation. Many providers also offer gateways such as OpenRouter or LiteLLM; use the chat-completions endpoint and model identifier supplied by that gateway.
-
-### Provider using an `x-api-key` header
-
-```text
-PHONE_CONTROL_VISION_API_URL=https://api.provider.example/v1/chat/completions
-PHONE_CONTROL_VISION_MODEL=provider-vision-model-id
-PHONE_CONTROL_VISION_API_KEY=your-provider-key
-PHONE_CONTROL_VISION_AUTH_HEADER=x-api-key
-PHONE_CONTROL_VISION_AUTH_SCHEME=
-```
-
-### Local server with no API key
-
-```text
-PHONE_CONTROL_VISION_PROVIDER=Local vision server
-PHONE_CONTROL_VISION_API_URL=http://127.0.0.1:11434/v1/chat/completions
-PHONE_CONTROL_VISION_MODEL=your-local-vision-model
-PHONE_CONTROL_VISION_AUTH_MODE=none
-PHONE_CONTROL_VISION_STREAM=false
-```
-
-The local service must be reachable from the Termux process. Do not expose an unauthenticated model server to the public Internet. On Android, `127.0.0.1` means the Android device itself; use the actual reachable address if the model server runs elsewhere.
-
-## Verify configuration
-
-After restarting the MCP server, call `phone_vision_status`. It reports the provider, model, endpoint, authentication mode and whether credentials are configured. It never shows API-key values. Then test `phone_visual_understanding` on a non-sensitive screen. This call sends screenshot pixels to the selected provider; do not use it on private screens unless that disclosure is acceptable.
+- Screenshot interpretation sends one JPEG preview as `input_image` plus the screen-analysis prompt as `input_text`.
+- Accessibility-only interpretation sends the selected hierarchy as text and does not send screenshot pixels.
+- Requests use the Codex Responses endpoint, streaming enabled, JSON-object output, low reasoning, a bounded output token budget and `store: false`.
+- The fast screenshot profile requests JSON-object output from Codex with low reasoning and a 256-token ceiling. A lower 96-token cap produced incomplete responses in live device tests. OAuth credentials and the account model catalogue are cached in memory, and the model catalogue is warmed at startup (and after a connected status check), so routine screenshots avoid model discovery and repeated credential-file reads.
+- The MCP parses the streamed response into its existing JSON screen-understanding result, including mapped control bounds and timing.
+- Screenshot buffers remain in memory and are erased after the explicit vision call.
 
 ## Troubleshooting
 
-- **401/403:** check the API key, key header and auth scheme.
-- **404:** check the full URL, including `/v1/chat/completions` where required.
-- **400/422:** check whether the provider supports image data URLs and any required request options; try `PHONE_CONTROL_VISION_STREAM=false` if it does not stream.
-- **429:** provider quota or rate limit; the MCP does not automatically switch models.
-- **Unsupported model:** select a vision-capable model accepted by that endpoint.
-- **No-key local endpoint:** set `PHONE_CONTROL_VISION_AUTH_MODE=none` only for a trusted service you control.
+- **`CODEX_SIGN_IN_REQUIRED`:** call `phone_chatgpt_connect` and complete the browser flow.
+- **`CODEX_USAGE_DISABLED`:** the OAuth callback did not return the Codex connector scopes required by this client; retry the Codex sign-in.
+- **OAuth callback does not arrive:** check that Chrome and Termux are on the same Android device and that the loopback callback port is available.
+- **`CHATGPT_TOKEN_REFRESH_FAILED`:** reconnect with `phone_chatgpt_connect`.
+- **Model rejects image input:** choose a model whose catalogue metadata includes image input.
+- **`429`:** the account has reached its current usage limit. The MCP reports the error and does not silently switch models.
 
-The default provider can always be restored by unsetting the `PHONE_CONTROL_VISION_*` overrides and using `NVIDIA_API_KEY`.
+OAuth tokens are stored locally by the MCP. The token values are never returned by `phone_chatgpt_status` or `phone_vision_status`.

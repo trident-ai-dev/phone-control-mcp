@@ -1,41 +1,52 @@
-# Architecture
+# PCM 1.0.0 / Trident 3.0.0 Architecture
 
-## Control model
+Phone Control MCP is the continuous autonomous task runtime in Termux. Trident is the native Android observation/action companion. GPT-6-Luna is the remote screen-understanding model, planner and independent semantic completion auditor.
 
-The MCP server is a tool adapter, not an autonomous planner. The assistant/client owns goal interpretation and chooses a single action using the latest observed state. Every UI mutation is serialized, validated, settled against Accessibility events, and followed by an explicit observation.
+## System map
 
-```text
-MCP host / assistant
-        | stdio MCP
-        v
-Phone Control MCP (Node.js)
-   |                |
-   | loopback HTTP  | ADB fallback
-   v                v
-Trident Android    Android Debug Bridge
-   |
-   +-- AccessibilityService (screen tree + actions)
-   +-- native screenshot endpoint (in-memory)
-   +-- PhoneMind (local task-level transition memory/model)
-   +-- optional Termux reconnect helper
-```
+    User / MCP host                Trident goal bar
+          |                              |
+          +---------------+--------------+
+                          v
+                     PCM Goal API
+                          |
+                   GoalSessionManager
+                          |
+              +-----------+-----------+
+              |                       |
+       Durable session state      GPT-6-Luna planner
+       - original goal              - screen vision
+       - task graph                 - memory update
+       - verified ledger            - next actions
+       - rolling memory                    |
+       - pending action                     v
+              |                       PCM executor
+              |                            |
+              +--------------------> Trident Accessibility
+                                           |
+                                    Android application
+                                           |
+                                  Fresh screen observation
+                                           |
+                                Independent completion audit
+                                           |
+                                    completed / blocked
+                                      or cancelled
 
-## Observation and action
+## Continuous-goal behavior
 
-- Trident Accessibility is primary. Fast snapshots preserve source Accessibility paths; callers must refresh after each screen transition.
-- ADB/UIAutomator is a bounded fallback when the native bridge is not available.
-- `phone_ui_action_and_observe` checks the supplied before-snapshot fingerprint, performs one action and returns the actual subsequent screen.
-- A short-lived, bounded transition memory may suggest a likely next screen, but always compares the prediction with actual observation.
-- The MCP server does not run chained actions or a background goal loop.
+- One original goal remains active across app and screen transitions.
+- No automatic time or decision-count cutoff is imposed.
+- Task graph, rolling memory, facts, verified results and pending actions are checkpointed.
+- After a daemon restart, PCM restores the same task and reconciles the live phone state before acting.
+- Empty plans and unchanged screens trigger backoff/re-observation, not an automatic task termination.
+- A goal-scoped three-minute partial CPU wake-lock lease is renewed every minute while active and released on terminal state; if PCM disappears, it expires.
+- Only the independent completion audit can verify the requested outcome.
 
-## Trident Android companion
+## Screenshot policy
 
-Trident starts a foreground service and serves a local bridge at `127.0.0.1:18765`. Its Termux reconnect helper uses a second loopback-only endpoint at port 18766, protected by a random installation-specific token. That token is generated at build time and injected into a generated Java class under `.build/`; the same token is read from a protected file under `$HOME/.config/trident-adb-smart/`. Neither value belongs in version control.
+The native screenshot endpoint returns JPEG bytes in memory. PCM prepares a model preview in memory and zeroes the preview/source buffers after use. Screenshot bytes, video frames and screenshot history are not persisted. Task journals store task metadata and text memory only.
 
-## PhoneMind
+## Platform constraints
 
-PhoneMind is a local bounded action-ranking/transition model, not a generative LLM and not an action executor. It is stored in Trident's app-private storage. Learning is explicit: callers can submit before/action/after state and provide success/failure/uncertain feedback. A model suggestion never performs a live action.
-
-## Vision provider
-
-The vision layer is provider-neutral and uses an OpenAI-compatible Chat Completions endpoint with image_url support. NVIDIA NIM + Nemotron 3.5 Super VL 120B-A12B is the default; each user may override the provider label, API URL, model, key, auth header/scheme, streaming mode and provider-specific request options. Local endpoints can disable authentication explicitly. Images are sent only when a vision tool is explicitly called and its configuration permits inference. No credentials are bundled.
+Trident uses Android Accessibility APIs for the active window. Other apps may expose incomplete Accessibility trees or render custom canvases. Captchas, app authentication, network failures, inaccessible controls and website-side errors can still require user input or block a task. Continuous execution allows the agent to keep working; it cannot guarantee that every third-party workflow is accessible or always available.

@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
 
-test("doctor reports an unavailable PhoneMind service instead of mislabelling it untrained", async () => {
+test("doctor reports runtime bridge readiness without requiring an on-device model", async () => {
   const bridge = createServer(async (_request, response) => {
     response.writeHead(200, { "content-type": "application/json" });
     response.end(JSON.stringify({
@@ -16,7 +16,6 @@ test("doctor reports an unavailable PhoneMind service instead of mislabelling it
       serviceRunning: true,
       localBridgeListening: true,
       accessibilityConnected: true,
-      phoneMind: { ok: false, available: false, trained: false }
     }));
   });
   await new Promise(resolve => bridge.listen(0, "127.0.0.1", resolve));
@@ -27,7 +26,7 @@ test("doctor reports an unavailable PhoneMind service instead of mislabelling it
         ...process.env,
         PHONE_CONTROL_ADB: path.join(root, "fixtures", "fake-adb.sh"),
         PHONE_CONTROL_TRIDENT_URL: "http://127.0.0.1:" + bridge.address().port,
-        PHONE_CONTROL_NVIDIA_SECRET_FILES: path.join(root, "missing-doctor-secret.json")
+        PHONE_CONTROL_VISION_SECRET_FILES: path.join(root, "missing-doctor-secret.json")
       },
       stdio: ["ignore", "pipe", "pipe"]
     });
@@ -46,8 +45,7 @@ test("doctor reports an unavailable PhoneMind service instead of mislabelling it
     assert.equal(code, 0, Buffer.concat(stderr).toString("utf8"));
     const report = JSON.parse(Buffer.concat(stdout).toString("utf8"));
     assert.equal(report.ready, true);
-    assert.equal(report.phoneMind.ok, false);
-    assert.equal(report.status, "PHONE_CONTROL_READY_PHONEMIND_STATUS_UNAVAILABLE");
+    assert.equal(report.status, "PHONE_CONTROL_READY");
   } finally {
     await new Promise(resolve => bridge.close(resolve));
   }
@@ -57,8 +55,7 @@ test("doctor reports an unavailable PhoneMind service instead of mislabelling it
 test("doctor reports ready when Accessibility is healthy but ADB fallback is offline", async () => {
   const bridge = createServer(async (request, response) => {
     const payload = request.url === "/status"
-      ? { ok: true, serviceRunning: true, localBridgeListening: true, accessibilityConnected: true,
-          phoneMind: { ok: true, trained: true } }
+      ? { ok: true, serviceRunning: true, localBridgeListening: true, accessibilityConnected: true }
       : { ok: true };
     response.writeHead(200, { "content-type": "application/json" });
     response.end(JSON.stringify(payload));
@@ -71,7 +68,7 @@ test("doctor reports ready when Accessibility is healthy but ADB fallback is off
         ...process.env,
         PHONE_CONTROL_ADB: path.join(root, "missing-adb-for-accessibility-only-doctor"),
         PHONE_CONTROL_TRIDENT_URL: "http://127.0.0.1:" + bridge.address().port,
-        PHONE_CONTROL_NVIDIA_SECRET_FILES: path.join(root, "missing-accessibility-only-secret.json")
+        PHONE_CONTROL_VISION_SECRET_FILES: path.join(root, "missing-accessibility-only-secret.json")
       },
       stdio: ["ignore", "pipe", "pipe"]
     });

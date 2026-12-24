@@ -23,9 +23,7 @@ echo "=== FOREGROUND SERVICE ==="
 "$HOME/bin/adb" shell dumpsys activity services dev.trident.adbsmart | grep -E 'ServiceRecord|isForeground|foregroundId|startRequested' | head -20 || true
 
 
-echo "=== INSTALLED APP METADATA ==="
-"$HOME/bin/adb" shell dumpsys package dev.trident.adbsmart | grep -E 'versionCode=|versionName=|targetSdk=' | head -8
-echo "=== ADMIN DECLARATION ==="
-cat "$ROOT/app/src/main/res/xml/device_admin.xml"
-echo "=== SOURCE THEME ==="
-grep -E 'TridentTheme|targetSdkVersion' "$ROOT/app/src/main/AndroidManifest.xml"
+echo "=== SOURCE APP METADATA ==="
+grep -E 'android:versionCode|android:versionName|android:targetSdkVersion|TridentTheme' "$ROOT/app/src/main/AndroidManifest.xml"
+echo "=== ACCESSIBILITY SERVICE CONFIG ==="
+cat "$ROOT/app/src/main/res/xml/accessibility_service_config.xml"

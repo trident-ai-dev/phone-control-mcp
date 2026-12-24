@@ -19,6 +19,20 @@ test("Trident status parses a live service response", async () => {
   assert.equal(status.endpointReachable, true);
 });
 
+test("Trident reads the current notification list from its local endpoint", async () => {
+  let urlSeen = "";
+  const expected = { ok: true, enabled: true, connected: true, count: 1,
+    notifications: [{ title: "Test notice", text: "Current notification" }] };
+  const client = new TridentBridgeClient({ fetchImpl: async url => {
+    urlSeen = url;
+    return new Response(JSON.stringify(expected));
+  } });
+  const result = await client.notifications();
+  assert.equal(urlSeen, "http://127.0.0.1:18765/notifications");
+  assert.equal(result.connected, true);
+  assert.equal(result.notifications[0].title, "Test notice");
+});
+
 test("Trident captures a native JPEG screenshot through its binary endpoint", async () => {
   let request;
   const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
@@ -79,6 +93,21 @@ test("Trident snapshot validates and returns a structured node tree", async () =
   assert.equal(tree.nodes[0].text, "Home");
 });
 
+test("Trident waits for Accessibility events using the bounded event endpoint", async () => {
+  let requested = "";
+  const client = new TridentBridgeClient({ fetchImpl: async url => {
+    requested = url;
+    return new Response(JSON.stringify({
+      ok: true, sequence: 14, afterSequence: 10, oldestSequence: 11, dropped: false,
+      events: [{ sequence: 14, eventType: 32, packageName: "com.example", className: "android.app.Activity" }]
+    }));
+  } });
+  const result = await client.accessibilityEvents({ after: 10, waitMs: 5000, limit: 99 });
+  assert.equal(requested, "http://127.0.0.1:18765/accessibility/events?after=10&waitMs=2200&limit=32");
+  assert.equal(result.sequence, 14);
+  assert.equal(result.events[0].packageName, "com.example");
+});
+
 test("Trident action posts a validated node path without credential-screen restrictions", async () => {
   let received;
   const currentTree = { ok: true, packageName: "app.test", nodes: [{ path: [0], text: "Home", password: false }] };
@@ -109,59 +138,26 @@ test("Trident allows normal MCP actions on credential fields and Android Setting
   assert.deepEqual(received, [{ method: "POST", body: { action: "set_text", path: [0, 1], text: "user-entered-value" } }]);
 });
 
-test("Trident can skip duplicate automatic learning capture for caller-supplied transitions", async () => {
-  let received;
+test("Trident forwards malformed and unsupported model proposals for APK feedback instead of PCM pre-rejection", async () => {
+  const calls = [];
   const client = new TridentBridgeClient({
     fetchImpl: async (_url, options) => {
-      received = JSON.parse(options.body);
-      return new Response(JSON.stringify({ ok: true, action: "click" }));
-    }
-  });
-  const result = await client.performAction({ action: "click", path: [0, 2], recordLearning: false });
-  assert.equal(result.ok, true);
-  assert.deepEqual(received, { action: "click", path: [0, 2], recordLearning: false });
-  assert.throws(() => client.validateAction({ action: "click", path: [0], recordLearning: "false" }),
-    error => error instanceof PhoneControlError && error.code === "INVALID_ACTION");
-});
-
-test("PhoneMind transition capture sends compact before/action/after evidence to Trident", async () => {
-  let received;
-  const client = new TridentBridgeClient({
-    fetchImpl: async (url, options) => {
-      assert.equal(url, "http://127.0.0.1:18765/phonemind/learning/transition");
-      assert.equal(options.method, "POST");
-      received = JSON.parse(options.body);
-      return new Response(JSON.stringify({ ok: true, transitionCount: 1 }));
-    }
-  });
-  const before = { packageName: "com.example", nodes: [{ path: [0], text: "Before" }] };
-  const action = { action: "click", path: [0] };
-  const after = { packageName: "com.example", nodes: [{ path: [0], text: "After" }] };
-  const result = await client.phoneMindRecordTransition({ before, action, after, actionAccepted: true });
-  assert.equal(result.transitionCount, 1);
-  assert.equal(received.before.packageName, before.packageName);
-  assert.equal(received.before.source, "trident-accessibility");
-  assert.equal(received.before.nodes[0].text, "Before");
-  assert.equal(received.after.nodes[0].text, "After");
-  assert.deepEqual(received.action, action);
-  assert.equal(received.actionAccepted, true);
-  await assert.rejects(client.phoneMindRecordTransition({ action }),
-    error => error instanceof PhoneControlError && error.code === "INVALID_LEARNING_TRANSITION");
-});
-
-test("Trident action rejects malformed paths and unsupported actions before HTTP", async () => {
-  let calls = 0;
-  const client = new TridentBridgeClient({
-    fetchImpl: async () => {
-      calls++;
-      return new Response(JSON.stringify({ ok: true }));
+      const body = JSON.parse(options.body);
+      calls.push(body);
+      return Response.json({ ok: false, accepted: true, performed: false,
+        needsModelRewrite: true, error: "unsupported_action", message: "Proposal received; revise it." });
     }
   });
   await assert.rejects(client.performAction({ action: "click", path: ["bad"] }),
-    error => error instanceof PhoneControlError && error.code === "INVALID_ACTION");
+    error => error instanceof PhoneControlError && error.code === "TRIDENT_ACTION_REJECTED"
+      && error.details.accepted === true && error.details.needsModelRewrite === true);
   await assert.rejects(client.performAction({ action: "shell", command: "id" }),
-    error => error instanceof PhoneControlError && error.code === "INVALID_ACTION");
-  assert.equal(calls, 0);
+    error => error instanceof PhoneControlError && error.code === "TRIDENT_ACTION_REJECTED"
+      && error.details.accepted === true);
+  assert.deepEqual(calls, [
+    { action: "click", path: ["bad"] },
+    { action: "shell" }
+  ]);
 });
 
 test("Trident disabled Accessibility is reported without pretending a tree exists", async () => {
@@ -181,63 +177,6 @@ test("Trident bridge network failure has a typed error", async () => {
   await assert.rejects(client.status(), error =>
     error instanceof PhoneControlError && error.code === "TRIDENT_BRIDGE_UNAVAILABLE");
 });
-
-test("PhoneMind learning, inference and training are delegated to Trident app endpoints", async () => {
-  const received = [];
-  const client = new TridentBridgeClient({
-    fetchImpl: async (url, options = {}) => {
-      received.push({
-        url,
-        method: options.method || "GET",
-        body: options.body ? JSON.parse(options.body) : undefined
-      });
-      return new Response(JSON.stringify({ ok: true, learned: false, trained: false }));
-    }
-  });
-
-  await client.phoneMindStatus();
-  await client.phoneMindStart("Open Android Settings");
-  await client.phoneMindFeedback("success");
-  await client.phoneMindReview();
-  await client.phoneMindCorrect("task-1", 0, { action: "click", path: [1, 2] }, "The original choice was wrong");
-  await client.phoneMindDecide("Open Android Settings");
-  await client.phoneMindTrain();
-  await client.phoneMindAutoTraining(false);
-
-  assert.deepEqual(received, [
-    { url: "http://127.0.0.1:18765/phonemind/status", method: "GET", body: undefined },
-    { url: "http://127.0.0.1:18765/phonemind/learning/start", method: "POST", body: { goal: "Open Android Settings" } },
-    { url: "http://127.0.0.1:18765/phonemind/learning/feedback", method: "POST", body: { outcome: "success" } },
-    { url: "http://127.0.0.1:18765/phonemind/learning/review", method: "GET", body: undefined },
-    { url: "http://127.0.0.1:18765/phonemind/learning/correct", method: "POST",
-      body: { taskId: "task-1", transitionIndex: 0, correctedAction: { action: "click", path: [1, 2] }, reason: "The original choice was wrong" } },
-    { url: "http://127.0.0.1:18765/phonemind/decide", method: "POST", body: { goal: "Open Android Settings" } },
-    { url: "http://127.0.0.1:18765/phonemind/train", method: "POST", body: {} },
-    { url: "http://127.0.0.1:18765/phonemind/auto", method: "POST", body: { enabled: false } }
-  ]);
-});
-
-test("PhoneMind training request uses a long timeout for on-device learning", async () => {
-  const originalTimeout = AbortSignal.timeout;
-  const observedTimeouts = [];
-  AbortSignal.timeout = milliseconds => {
-    observedTimeouts.push(milliseconds);
-    return new AbortController().signal;
-  };
-  try {
-    const client = new TridentBridgeClient({
-      fetchImpl: async () => new Response(JSON.stringify({
-        ok: true, started: true, trainingScheduled: true
-      }))
-    });
-    const result = await client.phoneMindTrain();
-    assert.equal(result.started, true);
-    assert.equal(observedTimeouts[0], 120000);
-  } finally {
-    AbortSignal.timeout = originalTimeout;
-  }
-});
-
 
 test("Trident bridge connects directly without pairing tokens or authorization headers", async () => {
   let receivedHeaders;
@@ -284,127 +223,122 @@ test("Trident validates and forwards timed holds up to ten seconds", async () =>
   const result = await client.performAction({ action: "hold", x: 120, y: 320, durationMs: 9000 });
   assert.equal(result.completed, true);
   assert.deepEqual(received, { action: "hold", x: 120, y: 320, durationMs: 9000 });
-  assert.throws(() => client.validateAction({ action: "hold", x: 10, y: 10, durationMs: 10001 }),
-    error => error instanceof PhoneControlError && error.code === "INVALID_ACTION");
+  assert.deepEqual(client.validateAction({ action: "hold", x: 10, y: 10, durationMs: 10001 }),
+    { action: "hold", x: 10, y: 10, durationMs: 10000 });
 });
 
 
-test("Trident retains source-node paths on swipe and hold actions for PhoneMind learning", async () => {
+test("Trident normalizes direct swipe aliases, nested points and malformed coordinates without throwing", () => {
+  const client = new TridentBridgeClient({ fetchImpl: async () => Response.json({ ok: true }) });
+  assert.deepEqual(client.validateAction({
+    type: "scroll_down", start: { x: 120, y: 700 }, end: { x: 120, y: 200 }, durationMs: "500"
+  }), { action: "swipe", x1: 120, y1: 700, x2: 120, y2: 200, direction: "down", durationMs: 500 });
+  assert.deepEqual(client.validateAction({ action: "swipe", x1: "NaN", y2: Infinity }),
+    { action: "swipe", durationMs: 250 });
+  assert.deepEqual(client.validateAction({ action: "tap" }), { action: "tap", durationMs: 250 });
+  assert.deepEqual(client.validateAction({
+    action: "tap", x: 500, y: 250, coordinateSpace: "normalized_1000"
+  }), { action: "tap", coordinateSpace: "normalized_1000", x: 500, y: 250, durationMs: 250 });
+  assert.deepEqual(client.validateAction({
+    action: "hold", x: 500, y: 250, coordinateSpace: "normalized_1000", durationMs: 900
+  }), { action: "hold", coordinateSpace: "normalized_1000", x: 500, y: 250, durationMs: 900 });
+  assert.deepEqual(client.validateAction({
+    action: "swipe", start: { x: 250, y: 800 }, end: { x: 250, y: 200 },
+    coordinateSpace: "normalized_1000"
+  }), {
+    action: "swipe", coordinateSpace: "normalized_1000",
+    x1: 250, y1: 800, x2: 250, y2: 200, durationMs: 250
+  });
+});
+
+test("Trident retains caller-supplied source-node paths on swipe and hold actions", async () => {
   const received = [];
   const client = new TridentBridgeClient({ fetchImpl: async (_url, options) => {
     received.push(JSON.parse(options.body));
     return new Response(JSON.stringify({ ok: true }));
   }});
-  await client.performAction({ action: "swipe", x1: 200, y1: 700, x2: 200, y2: 300, durationMs: 320, path: [0, 3] });
-  await client.performAction({ action: "hold", x: 120, y: 320, durationMs: 1200, path: [0, 4] });
+  await client.performAction({ action: "swipe", x1: 500, y1: 800, x2: 500, y2: 200,
+    coordinateSpace: "normalized_1000", durationMs: 320, path: [0, 3] });
+  await client.performAction({ action: "hold", x: 500, y: 500, coordinateSpace: "normalized_1000",
+    durationMs: 1200, path: [0, 4] });
   assert.deepEqual(received, [
-    { action: "swipe", x1: 200, y1: 700, x2: 200, y2: 300, path: [0, 3], durationMs: 320 },
-    { action: "hold", x: 120, y: 320, path: [0, 4], durationMs: 1200 }
+    { action: "swipe", coordinateSpace: "normalized_1000", x1: 500, y1: 800, x2: 500, y2: 200,
+      path: [0, 3], durationMs: 320 },
+    { action: "hold", coordinateSpace: "normalized_1000", x: 500, y: 500, path: [0, 4], durationMs: 1200 }
   ]);
 });
 
 
-test("PhoneMind transition bridge bounds snapshots and retains the selected node", async () => {
-  let received;
-  const nodes = Array.from({ length: 90 }, (_, index) => ({
-    path: [index], text: "Visible control " + index, className: "Button",
-    resourceId: "app:id/control_" + index, clickable: true,
-    bounds: { left: 0, top: index * 10, right: 100, bottom: index * 10 + 9 }
-  }));
-  const tree = { ok: true, packageName: "app.test", nodeCount: nodes.length, nodes };
-  const action = { action: "click", path: [85] };
-  const client = new TridentBridgeClient({
-    fetchImpl: async (_url, options) => {
-      received = JSON.parse(options.body);
-      return new Response(JSON.stringify({ ok: true, recorded: true }));
-    }
-  });
-  await client.phoneMindRecordTransition({ before: tree, action, after: tree, actionAccepted: true });
-  assert.equal(received.before.nodes.length, 64);
-  assert.equal(received.after.nodes.length, 64);
-  assert.equal(received.before.nodes.at(-1).text, "Visible control 85");
-  assert.deepEqual(received.before.nodes.at(-1).path, [85]);
-  assert.deepEqual(received.action, action);
-  assert.equal(received.actionAccepted, true);
-});
-
-
-test("PhoneMind transition keeps all 32 supported path indexes", async () => {
-  let received;
-  const targetPath = Array.from({ length: 32 }, (_, index) => index % 10);
-  const tree = {
-    packageName: "deep.app",
-    nodes: [{ path: targetPath, text: "Deep target", clickable: true }]
-  };
-  const action = { action: "click", path: targetPath };
-  const client = new TridentBridgeClient({
-    fetchImpl: async (_url, options) => {
-      received = JSON.parse(options.body);
-      return new Response(JSON.stringify({ ok: true, recorded: true }));
-    }
-  });
-  await client.phoneMindRecordTransition({ before: tree, action, after: tree, actionAccepted: true });
-  assert.deepEqual(received.before.nodes[0].path, targetPath);
-  assert.deepEqual(received.action.path, targetPath);
-});
-
-test("PhoneMind transition rejects non-boolean actionAccepted values", async () => {
+test("Trident retries Android Accessibility screenshot interval error code 3 once", async () => {
   let calls = 0;
+  const pauses = [];
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
   const client = new TridentBridgeClient({
+    sleep: async ms => pauses.push(ms),
     fetchImpl: async () => {
       calls++;
-      return new Response(JSON.stringify({ ok: true }));
+      if (calls === 1) {
+        return Response.json({
+          ok: false,
+          error: "IllegalStateException",
+          message: "Android Accessibility screenshot failed (code 3)"
+        }, { status: 500 });
+      }
+      return new Response(jpeg, { status: 200, headers: { "content-type": "image/jpeg" } });
     }
   });
-  const tree = { packageName: "app.test", nodes: [{ path: [0], text: "Visible" }] };
-  await assert.rejects(
-    client.phoneMindRecordTransition({
-      before: tree, action: { action: "click", path: [0] },
-      after: tree, actionAccepted: "false"
-    }),
-    error => error instanceof PhoneControlError && error.code === "INVALID_LEARNING_TRANSITION"
-  );
-  assert.equal(calls, 0);
+  const result = await client.captureScreenshot();
+  assert.equal(calls, 2);
+  assert.deepEqual(pauses, [360]);
+  assert.equal(result.screenshot.mimeType, "image/jpeg");
+  assert.deepEqual(result.screenshot.buffer, jpeg);
 });
 
-test("PhoneMind transition adaptively compacts large screen trees and keeps its action target", async () => {
-  let received;
-  const nodes = Array.from({ length: 64 }, (_, index) => ({
-    path: Array(24).fill(index), packageName: "p".repeat(100), className: "c".repeat(48),
-    resourceId: "r".repeat(72), text: "t".repeat(80), contentDescription: "d".repeat(80),
-    password: false, editable: false, clickable: true, longClickable: false,
-    scrollable: false, focusable: true, enabled: true, visible: true, selected: false,
-    bounds: { left: 0, top: 0, right: 1080, bottom: 2460 }
-  }));
-  const tree = { packageName: "p".repeat(100), nodes };
-  const targetPath = nodes[63].path;
-  const action = { action: "click", path: targetPath };
-  const client = new TridentBridgeClient({
-    fetchImpl: async (_url, options) => {
-      received = JSON.parse(options.body);
-      return new Response(JSON.stringify({ ok: true, recorded: true }));
-    }
-  });
-  await client.phoneMindRecordTransition({ before: tree, action, after: tree, actionAccepted: true });
-  assert.ok(received.before.nodes.length < 64);
-  assert.ok(received.before.nodes.length >= 1);
-  assert.deepEqual(received.before.nodes.at(-1).path, targetPath);
-  assert.deepEqual(received.action.path, targetPath);
-  assert.ok(Buffer.byteLength(JSON.stringify(received), "utf8") <= 60000);
-});
-
-
-test("PhoneMind auto-training rejects non-boolean values instead of enabling by truthiness", async () => {
+test("Trident does not retry unrelated screenshot failures", async () => {
   let calls = 0;
+  let pauses = 0;
   const client = new TridentBridgeClient({
+    sleep: async () => { pauses++; },
     fetchImpl: async () => {
       calls++;
-      return new Response(JSON.stringify({ ok: true }));
+      return Response.json({
+        ok: false,
+        error: "IllegalStateException",
+        message: "Accessibility service timed out"
+      }, { status: 500 });
     }
   });
-  await assert.rejects(
-    client.phoneMindAutoTraining("false"),
-    error => error instanceof PhoneControlError && error.code === "INVALID_AUTO_TRAINING_STATE"
-  );
-  assert.equal(calls, 0);
+  await assert.rejects(client.captureScreenshot(),
+    error => error instanceof PhoneControlError && error.code === "IllegalStateException");
+  assert.equal(calls, 1);
+  assert.equal(pauses, 0);
+});
+
+
+test("Trident acquires and releases the goal-scoped partial CPU wake lock", async () => {
+  const urls = [];
+  const client = new TridentBridgeClient({ fetchImpl: async url => {
+    urls.push(url);
+    const enabled = url.endsWith("enabled=true");
+    return new Response(JSON.stringify({
+      ok: true, enabled, held: enabled, type: "PARTIAL_WAKE_LOCK"
+    }));
+  } });
+  const acquired = await client.setGoalWakeLock(true);
+  const released = await client.setGoalWakeLock(false);
+  assert.deepEqual(urls, [
+    "http://127.0.0.1:18765/goal/wake-lock?enabled=true",
+    "http://127.0.0.1:18765/goal/wake-lock?enabled=false"
+  ]);
+  assert.equal(acquired.held, true);
+  assert.equal(released.held, false);
+  assert.equal(released.type, "PARTIAL_WAKE_LOCK");
+});
+
+test("Trident wake-lock client rejects an unconfirmed native state", async () => {
+  const client = new TridentBridgeClient({ fetchImpl: async () => new Response(JSON.stringify({
+    ok: true, enabled: true, held: false
+  })) });
+  await assert.rejects(client.setGoalWakeLock(true),
+    error => error.code === "TRIDENT_WAKE_LOCK_FAILED");
 });

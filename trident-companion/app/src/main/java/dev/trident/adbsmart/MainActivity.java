@@ -42,6 +42,7 @@ public final class MainActivity extends Activity {
     private static final String GOAL_LAST_RESULT = "last_goal_result";
     private static final String GOAL_REASONING_EFFORT = "reasoning_effort";
     private static final String GOAL_CONTENT_MODE = "content_mode";
+    private static final String VISION_SETUP_PROMPTED = "vision_setup_prompted";
     private static final int COLOR_BACKGROUND = Color.rgb(7, 7, 7);
     private static final int COLOR_SURFACE = Color.rgb(17, 16, 14);
     private static final int COLOR_SURFACE_ALT = Color.rgb(25, 21, 16);
@@ -61,6 +62,7 @@ public final class MainActivity extends Activity {
     private Button goalReasoningButton;
     private Button goalContentModeButton;
     private TextView goalModeHint;
+    private TextView visionStatus;
     private String goalReasoningEffort = "max";
     private String goalContentMode = "auto";
     private final ExecutorService goalExecutor = Executors.newSingleThreadExecutor();
@@ -350,6 +352,27 @@ public final class MainActivity extends Activity {
         if (!previousGoalResult.isEmpty()) goalStatus.setText(previousGoalResult);
         goalCard.addView(goalStatus, matchWrap());
 
+        LinearLayout visionCard = new LinearLayout(this);
+        visionCard.setOrientation(LinearLayout.VERTICAL);
+        visionCard.setPadding(dp(15), dp(14), dp(15), dp(14));
+        visionCard.setBackground(roundedSurface(COLOR_SURFACE, COLOR_BORDER, 17));
+        LinearLayout.LayoutParams visionCardParams = matchWrap();
+        visionCardParams.bottomMargin = dp(22);
+        root.addView(visionCard, visionCardParams);
+        TextView visionHeading = styledText("VISION MODEL", 10, COLOR_GOLD, true);
+        visionHeading.setLetterSpacing(0.15f);
+        visionCard.addView(visionHeading, matchWrap());
+        TextView visionCopy = styledText("Choose ChatGPT/Codex sign-in or an API key, then fetch and select a vision model.", 11,
+                COLOR_TEXT_SECONDARY, false);
+        visionCopy.setPadding(0, dp(5), 0, dp(8));
+        visionCard.addView(visionCopy, matchWrap());
+        visionStatus = styledText("CHECKING  ·  PCM VISION PROVIDER", 10, COLOR_TEXT_MUTED, true);
+        visionStatus.setPadding(dp(2), 0, 0, dp(8));
+        visionCard.addView(visionStatus, matchWrap());
+        Button visionSetup = actionButton("Configure vision model", false);
+        visionSetup.setOnClickListener(v -> showVisionSetupChoice());
+        visionCard.addView(visionSetup, matchWrap());
+
         TextView dashboardEyebrow = styledText("DEVICE CONFIGURATION", 10, COLOR_GOLD, true);
         dashboardEyebrow.setLetterSpacing(0.16f);
         dashboardEyebrow.setPadding(dp(1), 0, 0, dp(5));
@@ -385,6 +408,7 @@ public final class MainActivity extends Activity {
         scroll.addView(root);
         setContentView(scroll);
         scroll.requestApplyInsets();
+        refreshVisionStatus();
     }
 
     private LinearLayout horizontalRow() {
@@ -761,6 +785,213 @@ public final class MainActivity extends Activity {
         handler.postDelayed(clearReconnectNotice, success ? 4500L : 9000L);
     }
 
+    private void refreshVisionStatus() {
+        if (activityDestroyed || visionStatus == null) return;
+        goalExecutor.execute(() -> {
+            try {
+                JSONObject response = goalApiRequest("GET", "/v1/vision/status", null);
+                JSONObject config = response.optJSONObject("config");
+                JSONObject session = response.optJSONObject("session");
+                boolean connected = "api".equals(config == null ? "" : config.optString("mode"))
+                        ? response.optBoolean("configured", false)
+                        : session != null && session.optBoolean("connected", false);
+                String provider = config == null ? "Vision provider" : config.optString("provider", "Vision provider");
+                String model = config == null ? "" : config.optString("model", "");
+                boolean liveMode = config != null && config.optBoolean("liveMode", false);
+                String message = connected
+                        ? "READY  ·  " + provider + (model.isEmpty() ? "" : "  ·  " + model)
+                                + (liveMode ? "  ·  LIVE" : "")
+                        : "SETUP REQUIRED  ·  CHOOSE A VISION PROVIDER";
+                handler.post(() -> {
+                    if (activityDestroyed || visionStatus == null) return;
+                    visionStatus.setText(message);
+                    if (!connected && !goalPreferences.getBoolean(VISION_SETUP_PROMPTED, false)) {
+                        goalPreferences.edit().putBoolean(VISION_SETUP_PROMPTED, true).apply();
+                        showVisionSetupChoice();
+                    }
+                });
+            } catch (Exception error) {
+                handler.post(() -> {
+                    if (!activityDestroyed && visionStatus != null) {
+                        visionStatus.setText("PCM VISION SERVICE UNAVAILABLE  ·  " + shortGoalError(error));
+                    }
+                });
+            }
+        });
+    }
+
+    private void showVisionSetupChoice() {
+        if (activityDestroyed) return;
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Set up screen understanding")
+                .setMessage("Connect a ChatGPT/Codex account, or use an API key and choose a vision model.")
+                .setPositiveButton("Sign in with Codex", (dialog, which) -> connectVisionCodex())
+                .setNeutralButton("Use API key", (dialog, which) -> showApiProviderChoice())
+                .setNegativeButton("Later", null)
+                .show();
+    }
+
+    private void connectVisionCodex() {
+        if (goalRequestBusy || activityDestroyed) return;
+        goalRequestBusy = true;
+        if (visionStatus != null) visionStatus.setText("CONNECTING  ·  OPENING CODEX SIGN-IN");
+        goalExecutor.execute(() -> {
+            try {
+                JSONObject response = goalApiRequest("POST", "/v1/vision/connect", new JSONObject(), 12000);
+                String message = response.optString("instructions", "Complete sign-in in Chrome, then return to Trident.");
+                handler.post(() -> {
+                    goalRequestBusy = false;
+                    if (activityDestroyed) return;
+                    if (visionStatus != null) visionStatus.setText("SIGN-IN PENDING  ·  COMPLETE IN CHROME");
+                    android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show();
+                    pollVisionCodexStatus(0);
+                });
+            } catch (Exception error) {
+                handler.post(() -> {
+                    goalRequestBusy = false;
+                    if (!activityDestroyed && visionStatus != null) {
+                        visionStatus.setText("SIGN-IN FAILED  ·  " + shortGoalError(error));
+                    }
+                });
+            }
+        });
+    }
+
+    private void pollVisionCodexStatus(int attempt) {
+        if (activityDestroyed || attempt >= 120) return;
+        handler.postDelayed(() -> goalExecutor.execute(() -> {
+            try {
+                JSONObject response = goalApiRequest("GET", "/v1/vision/status", null);
+                JSONObject session = response.optJSONObject("session");
+                boolean connected = session != null && session.optBoolean("connected", false);
+                if (connected) {
+                    handler.post(() -> refreshVisionStatus());
+                } else {
+                    pollVisionCodexStatus(attempt + 1);
+                }
+            } catch (Exception ignored) {
+                pollVisionCodexStatus(attempt + 1);
+            }
+        }), 2000L);
+    }
+
+    private void showApiProviderChoice() {
+        String[] providers = {"Google Gemini  ·  streaming or Live", "OpenAI-compatible provider"};
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Choose an API provider")
+                .setItems(providers, (dialog, which) -> showApiKeyForm(which == 0 ? "gemini" : "openai-compatible"))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void showApiKeyForm(String provider) {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(20), dp(8), dp(20), 0);
+        EditText apiKey = new EditText(this);
+        apiKey.setHint("API key");
+        apiKey.setSingleLine(true);
+        apiKey.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        form.addView(apiKey, matchWrap());
+        EditText baseUrl = null;
+        if ("openai-compatible".equals(provider)) {
+            baseUrl = new EditText(this);
+            baseUrl.setHint("Provider base URL (for example https://api.example.com/v1)");
+            baseUrl.setSingleLine(true);
+            baseUrl.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                    | android.text.InputType.TYPE_TEXT_VARIATION_URI);
+            form.addView(baseUrl, matchWrap());
+        }
+        final EditText selectedBaseUrl = baseUrl;
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Connect " + ("gemini".equals(provider) ? "Google Gemini" : "API provider"))
+                .setMessage("Paste the provider API key. Fetch models next, then select the model to use.")
+                .setView(form)
+                .setPositiveButton("Fetch models", (dialog, which) -> {
+                    String key = apiKey.getText().toString().trim();
+                    String base = selectedBaseUrl == null ? "" : selectedBaseUrl.getText().toString().trim();
+                    fetchVisionModels(provider, key, base);
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void fetchVisionModels(String provider, String apiKey, String baseUrl) {
+        if (apiKey.isEmpty()) {
+            android.widget.Toast.makeText(this, "Paste an API key first", android.widget.Toast.LENGTH_SHORT).show();
+            showApiKeyForm(provider);
+            return;
+        }
+        if (visionStatus != null) visionStatus.setText("FETCHING  ·  PROVIDER VISION MODELS");
+        goalExecutor.execute(() -> {
+            try {
+                JSONObject request = new JSONObject().put("provider", provider).put("apiKey", apiKey);
+                if (!baseUrl.isEmpty()) request.put("baseUrl", baseUrl);
+                JSONObject response = goalApiRequest("POST", "/v1/vision/models", request, 15000);
+                org.json.JSONArray models = response.optJSONArray("models");
+                if (models == null || models.length() == 0) throw new IllegalStateException("No models were returned");
+                String[] labels = new String[models.length()];
+                for (int i = 0; i < models.length(); i++) {
+                    JSONObject model = models.getJSONObject(i);
+                    labels[i] = model.optString("displayName", model.optString("id"))
+                            + (model.optBoolean("supportsLive", false) ? "  ·  Live supported" : "");
+                }
+                handler.post(() -> new android.app.AlertDialog.Builder(this)
+                        .setTitle("Select a vision model")
+                        .setItems(labels, (dialog, which) -> {
+                            JSONObject selected = models.optJSONObject(which);
+                            String model = selected.optString("id");
+                            if ("gemini".equals(provider) && selected.optBoolean("supportsLive", false)) {
+                                new android.app.AlertDialog.Builder(this)
+                                        .setTitle("Choose Gemini connection mode")
+                                        .setItems(new String[]{"Fast streaming", "Gemini Live realtime"},
+                                                (modeDialog, mode) -> saveVisionApiConfig(provider, apiKey, baseUrl,
+                                                        model, mode == 1))
+                                        .setNegativeButton("Cancel", null)
+                                        .show();
+                            } else {
+                                saveVisionApiConfig(provider, apiKey, baseUrl, model, false);
+                            }
+                        })
+                        .setNegativeButton("Cancel", null)
+                        .show());
+            } catch (Exception error) {
+                handler.post(() -> {
+                    if (visionStatus != null) visionStatus.setText("MODEL FETCH FAILED  ·  " + shortGoalError(error));
+                    new android.app.AlertDialog.Builder(this).setTitle("Could not fetch models")
+                            .setMessage(shortGoalError(error)).setPositiveButton("Try again", (dialog, which) ->
+                                    showApiKeyForm(provider)).setNegativeButton("Cancel", null).show();
+                });
+            }
+        });
+    }
+
+    private void saveVisionApiConfig(String provider, String apiKey, String baseUrl, String model, boolean liveMode) {
+        goalExecutor.execute(() -> {
+            try {
+                JSONObject config = new JSONObject().put("mode", "api").put("provider", provider)
+                        .put("apiKey", apiKey).put("model", model).put("liveMode", liveMode);
+                if (!baseUrl.isEmpty()) config.put("baseUrl", baseUrl);
+                goalApiRequest("POST", "/v1/vision/config", config, 12000);
+                handler.post(() -> {
+                    if (!activityDestroyed) {
+                        refreshVisionStatus();
+                        android.widget.Toast.makeText(this,
+                                liveMode ? "Gemini Live connected" : "Vision provider connected",
+                                android.widget.Toast.LENGTH_SHORT).show();
+                    }
+                });
+            } catch (Exception error) {
+                handler.post(() -> {
+                    if (!activityDestroyed && visionStatus != null) {
+                        visionStatus.setText("PROVIDER SAVE FAILED  ·  " + shortGoalError(error));
+                    }
+                });
+            }
+        });
+    }
+
 
     private void submitGoal() {
         if (goalRequestBusy || !activeGoalId.isEmpty() || activityDestroyed) return;
@@ -1014,13 +1245,17 @@ public final class MainActivity extends Activity {
     }
 
     private JSONObject goalApiRequest(String method, String path, JSONObject body) throws Exception {
+        return goalApiRequest(method, path, body, 3500);
+    }
+
+    private JSONObject goalApiRequest(String method, String path, JSONObject body, int timeoutMs) throws Exception {
         HttpURLConnection connection = null;
         try {
             URL url = new URL("http://127.0.0.1:18767" + path);
             connection = (HttpURLConnection) url.openConnection();
             connection.setRequestMethod(method);
             connection.setConnectTimeout(1800);
-            connection.setReadTimeout(3500);
+            connection.setReadTimeout(timeoutMs);
             connection.setRequestProperty("Accept", "application/json");
             String controlToken = ControlTokenStore.read(this);
             if (controlToken.isEmpty()) {

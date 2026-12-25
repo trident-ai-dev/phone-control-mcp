@@ -7,6 +7,8 @@ import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
 import { PhoneControlError } from "../adb/adb-client.mjs";
 import { ChatGPTPlanClient, OPENAI_RESPONSES_URL } from "./chatgpt-plan-client.mjs";
+import { createGeminiLiveResponse } from "./gemini-live-client.mjs";
+import { DEFAULT_VISION_CONFIG_FILE, readVisionProviderConfig } from "./provider-config.mjs";
 
 export const DEFAULT_OPENAI_RESPONSES_URL = OPENAI_RESPONSES_URL;
 
@@ -525,7 +527,9 @@ export class VisionClient {
     stream,
     timeoutMs,
     maxImageBytes = MAX_IMAGE_BYTES,
-    imagePreprocessor = normalizeImagePreview
+    imagePreprocessor = normalizeImagePreview,
+    providerConfigFile = DEFAULT_VISION_CONFIG_FILE,
+    webSocketImpl
   } = {}) {
     const configuredEndpoint = endpoint;
     this.chatgptMode = !configuredEndpoint;
@@ -558,12 +562,159 @@ export class VisionClient {
     this.timeoutMs = Number.isFinite(configuredTimeout) ? Math.max(1000, Math.min(300000, configuredTimeout)) : DEFAULT_TIMEOUT_MS;
     this.maxImageBytes = maxImageBytes;
     this.imagePreprocessor = imagePreprocessor;
+    this.providerConfigFile = providerConfigFile;
+    this.webSocketImpl = webSocketImpl;
+    this.providerConfigStamp = null;
+    this.initialSettings = {
+      chatgptMode: this.chatgptMode,
+      endpoint: this.endpoint,
+      model: this.model,
+      provider: this.provider,
+      apiKey: this.apiKey,
+      liveMode: false,
+      authHeader: this.authHeader,
+      authScheme: this.authScheme,
+      authMode: this.authMode,
+      stream: this.stream
+    };
     this.credentialLoader = credentialLoader || (() => this.loadCredentials());
     this.lastImageInference = { state: "not_tested" };
     this.lastTextInference = { state: "not_tested" };
   }
 
+  async refreshProviderConfig() {
+    if (!this.providerConfigFile) return;
+    let stat;
+    try { stat = await fs.stat(this.providerConfigFile); }
+    catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      if (this.providerConfigStamp !== null) {
+        Object.assign(this, this.initialSettings);
+        this.providerConfigStamp = null;
+      }
+      return;
+    }
+    const stamp = `${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`;
+    if (stamp === this.providerConfigStamp) return;
+    const config = await readVisionProviderConfig(this.providerConfigFile);
+    if (!config) {
+      Object.assign(this, this.initialSettings);
+      this.providerConfigStamp = null;
+      return;
+    }
+    if (config.mode === "codex") {
+      this.chatgptMode = true;
+      this.endpoint = OPENAI_RESPONSES_URL;
+      this.model = "gpt-6-luna";
+      this.provider = "OpenAI ChatGPT";
+      this.apiKey = undefined;
+      this.liveMode = false;
+      this.authHeader = "authorization";
+      this.authScheme = "Bearer";
+      this.authMode = "required";
+      this.stream = true;
+    } else {
+      this.chatgptMode = false;
+      this.endpoint = normalizeVisionEndpoint(config.endpoint);
+      this.model = config.model;
+      this.provider = config.provider;
+      this.apiKey = config.apiKey;
+      this.liveMode = config.liveMode;
+      this.authHeader = config.providerType === "gemini" ? "x-goog-api-key" : "authorization";
+      this.authScheme = config.providerType === "gemini" ? "" : "Bearer";
+      this.authMode = "required";
+      this.stream = true;
+    }
+    this.providerConfigStamp = stamp;
+  }
+
+  async createModelResponse(options) {
+    await this.refreshProviderConfig();
+    if (this.chatgptMode) return this.chatgptClient.createResponse(options);
+    const { credentials } = await this.credentialLoader();
+    if (!credentials.length) {
+      throw new PhoneControlError("VISION_CREDENTIAL_NOT_FOUND", "No vision API key was configured");
+    }
+    if (this.liveMode) {
+      return createGeminiLiveResponse({
+        model: this.model,
+        apiKey: credentials[0].key,
+        instructions: options.instructions,
+        input: options.input,
+        signal: options.signal,
+        timeoutMs: this.timeoutMs,
+        WebSocketImpl: this.webSocketImpl
+      });
+    }
+    const convertContent = content => {
+      if (!Array.isArray(content)) return content;
+      return content.map(part => {
+        if (part?.type === "input_text") return { type: "text", text: part.text || "" };
+        if (part?.type === "input_image") return {
+          type: "image_url", image_url: { url: part.image_url }
+        };
+        return part;
+      });
+    };
+    const messages = [
+      ...(options.instructions ? [{ role: "system", content: options.instructions }] : []),
+      ...(options.input || []).map(item => ({ role: item.role, content: convertContent(item.content) }))
+    ];
+    const maxTokens = Math.max(256, Math.min(8192, Number(options.maxOutputTokens) || 1024));
+    const body = {
+      temperature: 0.2,
+      top_p: 0.9,
+      max_tokens: maxTokens,
+      ...this.extraBody,
+      model: this.model,
+      stream: true,
+      messages
+    };
+    const started = performance.now();
+    try {
+      let lastError;
+      for (let index = 0; index < credentials.length; index++) {
+        const credential = credentials[index];
+        let response;
+        try {
+          const timeout = AbortSignal.timeout(this.timeoutMs);
+          const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+          response = await this.fetchImpl(this.endpoint, {
+            method: "POST",
+            headers: this.requestHeaders(credential, true),
+            body: JSON.stringify(body),
+            signal
+          });
+        } catch (error) {
+          throw new PhoneControlError(error.name === "TimeoutError" || error.name === "AbortError"
+            ? "VISION_TIMEOUT" : "VISION_NETWORK_ERROR",
+          `${this.provider} request failed: ${error.message}`, { endpoint: safeEndpointForStatus(this.endpoint) });
+        }
+        if (response.ok) {
+          const stream = await readChatCompletion(response, started);
+          const choice = stream.data.choices?.[0];
+          const text = messageContentText(choice?.message?.content);
+          if (!text.trim()) throw new PhoneControlError("VISION_EMPTY_RESPONSE", `${this.provider} returned no model output`);
+          return {
+            text, model: stream.data.model || this.model, usage: stream.data.usage || null,
+            firstTokenMs: stream.firstChunkMs, totalMs: Math.round(performance.now() - started)
+          };
+        }
+        let data = {};
+        try { data = await response.json(); } catch { }
+        lastError = providerError(response.status,
+          data?.error?.message || data?.message || data?.error,
+          { retryAfter: response.headers?.get?.("retry-after") || null }, this.provider);
+        if (![401, 403].includes(response.status) || index + 1 >= credentials.length) throw lastError;
+      }
+      throw lastError || new PhoneControlError("VISION_AUTH_FAILED", `${this.provider} rejected the configured credential`);
+    } finally {
+      body.messages = [];
+    }
+  }
+
   async warmUp() {
+    await this.refreshProviderConfig();
     if (!this.chatgptMode) return { ready: false, provider: "disabled" };
     const result = await this.chatgptClient.warmUp();
     this.model = result.model;
@@ -628,6 +779,7 @@ export class VisionClient {
   }
 
   async status() {
+    await this.refreshProviderConfig();
     const { credentials, sources } = await this.credentialLoader();
     const presentSources = sources.filter(source => source.present);
     if (this.chatgptMode) {
@@ -655,7 +807,10 @@ export class VisionClient {
       provider: this.provider,
       model: this.model,
       endpoint: safeEndpointForStatus(this.endpoint),
-      apiFormat: "OpenAI-compatible chat completions with image_url support",
+      apiFormat: this.liveMode
+        ? "Gemini Live API WebSocket with bidirectional text/image turns"
+        : "OpenAI-compatible chat completions with image_url support",
+      liveMode: this.liveMode,
       authentication: this.authMode === "none" ? "none" : "api_key",
       credentialSourceCount: presentSources.length,
       uniqueCredentialCount: credentials.filter(item => item.source !== "no-auth").length,
@@ -672,7 +827,7 @@ export class VisionClient {
   }
 
   connectChatGPT(options = {}) { return this.chatgptClient.startSignIn(options); }
-  chatGPTStatus() { return this.chatgptClient.status(); }
+  async chatGPTStatus() { await this.refreshProviderConfig(); return this.chatgptClient.status(); }
   chatGPTModels(options = {}) { return this.chatgptClient.listModels(options); }
 
   buildPrompt({ task, context, imageDimensions = null, detail = "fast" }) {
@@ -709,9 +864,7 @@ export class VisionClient {
     taskPlan = null, ledger = null, memorySummary = "", pendingAction = null,
     observationEvents = [], observationFreshness = null
   } = {}) {
-    if (!this.chatgptMode) {
-      throw new PhoneControlError("GOAL_REQUIRES_CODEX", "Phone goal execution requires the pinned GPT-6-Luna Codex OAuth connection");
-    }
+    await this.refreshProviderConfig();
     if (!Buffer.isBuffer(image) && !(image instanceof Uint8Array)) {
       throw new PhoneControlError("INVALID_IMAGE", "Goal planning requires a current phone screenshot");
     }
@@ -811,7 +964,7 @@ export class VisionClient {
         ? Math.max(8192, outputBudgets[reasoningEffort] || 0) : (outputBudgets[reasoningEffort] || 1024);
       const retryOutputBudget = Math.min(32768, initialOutputBudget * 2);
       try {
-        completion = await this.chatgptClient.createResponse({
+        completion = await this.createModelResponse({
           ...responseOptions, maxOutputTokens: initialOutputBudget
         });
       } catch (error) {
@@ -819,7 +972,7 @@ export class VisionClient {
         plannerRetryCount = 1;
         providerMs += Number(error.elapsedMs) || 0;
         if (Number.isFinite(error.firstTokenMs)) firstTokenMs = error.firstTokenMs;
-        completion = await this.chatgptClient.createResponse({
+        completion = await this.createModelResponse({
           ...responseOptions, maxOutputTokens: retryOutputBudget
         });
       }
@@ -838,7 +991,7 @@ export class VisionClient {
             text: "The previous completion did not contain a valid structured goal decision. Re-read the current phone screenshot, original user goal and last action outcome. Return exactly one compact JSON object with a recognized status and an actions array. For continue, include exactly one action. Do not add prose or markdown."
           }]
         }];
-        completion = await this.chatgptClient.createResponse({
+        completion = await this.createModelResponse({
           ...responseOptions,
           input: repairInput,
           maxOutputTokens: retryOutputBudget
@@ -880,7 +1033,7 @@ export class VisionClient {
     memorySummary = "", history = [], pendingAction = null, packageName = null, tree = [],
     reasoningEffort = "max", signal
   } = {}) {
-    if (!this.chatgptMode) throw new PhoneControlError("GOAL_REQUIRES_CODEX", "Goal verification requires the pinned GPT-6-Luna Codex OAuth connection");
+    await this.refreshProviderConfig();
     if (!Buffer.isBuffer(image) && !(image instanceof Uint8Array)) throw new PhoneControlError("INVALID_IMAGE", "Goal audit requires a fresh phone screenshot");
     const started = performance.now();
     let preview = null;
@@ -907,7 +1060,7 @@ export class VisionClient {
         "CURRENT APP: " + safeString(packageName, 180),
         "CURRENT ACCESSIBILITY ELEMENTS: " + JSON.stringify(compactTree)
       ].join("\n");
-      const response = await this.chatgptClient.createResponse({
+      const response = await this.createModelResponse({
         model: this.model || undefined,
         instructions: "Independent task-completion auditor. Return only the requested JSON. Never claim completion without evidence.",
         input: [{ role: "user", content: [
@@ -952,6 +1105,7 @@ export class VisionClient {
   }
 
   async analyzeImage({ image, mimeType = "image/png", task, context = null, detail = "fast" } = {}) {
+    await this.refreshProviderConfig();
     if (detail !== "fast" && detail !== "detailed") {
       throw new PhoneControlError("INVALID_VISION_DETAIL", "Vision detail must be fast or detailed");
     }
@@ -1062,6 +1216,60 @@ export class VisionClient {
           this.lastImageInference = {
             state: "failed", code: mapped.code, message: safeString(mapped.message, 300),
             timing: { preprocessingMs, providerMs: Math.round(performance.now() - providerStarted), totalMs: Math.round(performance.now() - totalStartedAt) },
+            providerAttempts: 1, checkedAt: new Date().toISOString()
+          };
+          throw mapped;
+        }
+      }
+      if (this.liveMode) {
+        providerStartedAt = performance.now();
+        try {
+          const completion = await this.createModelResponse({
+            model: this.model || undefined,
+            instructions: "You are the screenshot-understanding component of Phone Control MCP. Return only the JSON object requested by the user prompt. Do not add markdown or prose.",
+            input: [{ role: "user", content: [
+              { type: "input_text", text: prompt },
+              { type: "input_image", image_url: dataUrl }
+            ] }],
+            signal: AbortSignal.timeout(this.timeoutMs),
+            maxOutputTokens: detail === "detailed" ? 192 : 96
+          });
+          const { parsed, rawText } = parseStructuredContent(completion.text);
+          const display = context?.displayBounds;
+          const deviceDimensions = display?.right > 0 && display?.bottom > 0
+            ? { width: display.right, height: display.bottom } : sourceDimensions;
+          const mappedAnalysis = mapPreviewBoundsToSource(parsed, deviceDimensions, previewDimensions);
+          const timing = {
+            preprocessingMs,
+            providerMs: completion.totalMs,
+            firstChunkMs: completion.firstTokenMs,
+            totalMs: Math.round(performance.now() - totalStartedAt),
+            streaming: true
+          };
+          this.lastImageInference = {
+            state: "available", status: 200, provider: this.provider,
+            servedModel: completion.model, timing, providerAttempts: 1,
+            originalImageBytes, sentImageBytes: preview.length,
+            sentImageMimeType: previewMimeType, checkedAt: new Date().toISOString()
+          };
+          return {
+            provider: this.provider, model: completion.model, servedModel: completion.model,
+            finishReason: "completed", usage: completion.usage,
+            format: parsed ? "json" : "text", analysis: mappedAnalysis || null,
+            text: parsed ? undefined : rawText, credentialSource: "Gemini API key",
+            imageBytes: originalImageBytes, imageMimeType: mimeType,
+            sentImageBytes: preview.length, sentImageMimeType: previewMimeType,
+            imageMaxEdge: this.imagePreprocessor ? MAX_PREVIEW_EDGE : null,
+            sourceImageDimensions: sourceDimensions, previewImageDimensions: previewDimensions,
+            coordinateSpace: sourceDimensions && previewDimensions ? "original_device_screenshot_pixels" : "supplied_preview_pixels",
+            timing, firstChunkMs: completion.firstTokenMs, streamed: true, providerAttempts: 1
+          };
+        } catch (error) {
+          const mapped = error instanceof PhoneControlError ? error : new PhoneControlError(error.code || "VISION_LIVE_ERROR",
+            error.message || "Gemini Live visual understanding failed");
+          this.lastImageInference = {
+            state: "failed", code: mapped.code, message: safeString(mapped.message, 300),
+            timing: { preprocessingMs, providerMs: Math.round(performance.now() - providerStartedAt), totalMs: Math.round(performance.now() - totalStartedAt) },
             providerAttempts: 1, checkedAt: new Date().toISOString()
           };
           throw mapped;
@@ -1240,6 +1448,7 @@ export class VisionClient {
   }
 
   async analyzeAccessibilityTree({ nodes, packageName = null, task, hierarchySource = "trident-accessibility" } = {}) {
+    await this.refreshProviderConfig();
     if (!Array.isArray(nodes) || nodes.length === 0) {
       throw new PhoneControlError("ACCESSIBILITY_TREE_EMPTY", "No Accessibility nodes are available for text-only screen understanding");
     }
@@ -1302,9 +1511,9 @@ export class VisionClient {
       if (this.chatgptMode) throw new PhoneControlError("CHATGPT_SIGN_IN_REQUIRED", "Connect ChatGPT first by calling phone_chatgpt_connect");
       throw new PhoneControlError("VISION_CREDENTIAL_NOT_FOUND", "No vision API key was configured");
     }
-    if (this.chatgptMode) {
+    if (this.chatgptMode || this.liveMode) {
       const started = performance.now();
-      const completion = await this.chatgptClient.createResponse({
+      const completion = await this.createModelResponse({
         model: this.model || undefined,
         instructions: "You are the screen-understanding component of Phone Control MCP. Return only the JSON object requested. Do not add markdown or prose.",
         input: [{ role: "user", content: [{ type: "input_text", text: prompt }] }],
@@ -1315,11 +1524,11 @@ export class VisionClient {
       this.lastTextInference = { state: "available", status: 200, servedModel: completion.model,
         timing: { firstTokenMs: completion.firstTokenMs, totalMs: completion.totalMs }, checkedAt: new Date().toISOString() };
       return {
-        provider: "OpenAI ChatGPT", model: completion.model, servedModel: completion.model,
+        provider: this.provider, model: completion.model, servedModel: completion.model,
         finishReason: "completed", usage: completion.usage, format: parsed ? "json" : "text",
         analysis: parsed || null, text: parsed ? undefined : rawText,
         analysisSource: "accessibility_hierarchy_text", nodeCount: nodes.length,
-        credentialSource: "ChatGPT OAuth",
+        credentialSource: this.liveMode ? "Gemini API key" : "ChatGPT OAuth",
         timing: { firstTokenMs: completion.firstTokenMs, providerMs: completion.totalMs, totalMs: Math.round(performance.now() - started) }
       };
     }

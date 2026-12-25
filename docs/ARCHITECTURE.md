@@ -1,6 +1,6 @@
-# PCM 1.0.0 / Trident 3.0.0 Architecture
+# PCM 1.1.0 / Trident 3.1.0 Architecture
 
-Phone Control MCP is the continuous autonomous task runtime in Termux. Trident is the native Android observation/action companion. GPT-6-Luna is the remote screen-understanding model, planner and independent semantic completion auditor.
+Phone Control MCP is the continuous autonomous task runtime in Termux. Trident is the native Android observation/action companion. The selected remote vision provider powers screen understanding, planning and independent semantic completion auditing; Codex OAuth remains an available provider.
 
 ## System map
 
@@ -14,7 +14,7 @@ Phone Control MCP is the continuous autonomous task runtime in Termux. Trident i
                           |
               +-----------+-----------+
               |                       |
-       Durable session state      GPT-6-Luna planner
+       Durable session state      selected vision provider
        - original goal              - screen vision
        - task graph                 - memory update
        - verified ledger            - next actions

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0 — 2026-12-24 / Trident 3.1.0
+
+- Added first-run provider setup for Codex sign-in, Gemini, and OpenAI-compatible vision APIs.
+- Added provider model discovery and API-backed goal planning/completion verification.
+- Added Gemini Live WebSocket mode for models that advertise bidirectional generation.
+- Added streaming model responses for API-backed planning and updated Trident to 3.1.0.
+
 ## 1.0.2 — 2026-12-24 / Trident 3.0.3
 
 - Published the long-horizon autonomous goal runtime with durable task graphs, rolling task memory and restart recovery.

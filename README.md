@@ -1,10 +1,10 @@
-# Phone Control MCP 1.0.2 + Trident Android 3.0.3
+# Phone Control MCP 1.1.0 + Trident Android 3.1.0
 
-Phone Control MCP (PCM) is an Android/Termux MCP server for controlling a real Android device. Trident is its native Android companion. Together they provide Accessibility-first screen observation and actions, plus continuous natural-language goals planned and independently verified by GPT-6-Luna through a user's ChatGPT sign-in.
+Phone Control MCP (PCM) is an Android/Termux MCP server for controlling a real Android device. Trident is its native Android companion. Together they provide Accessibility-first screen observation and actions, plus continuous natural-language goals planned and independently verified by the selected vision provider.
 
 ## Download Trident
 
-**[Download Trident Android 3.0.3 APK](releases/TridentAdbSmart-3.0.3.apk)**
+**[Download the latest published Trident APK (3.0.3)](releases/TridentAdbSmart-3.0.3.apk)**. It predates the 3.1.0 setup UI; build the current source below to use the new onboarding screens.
 
 The APK is a public, token-free distribution build. It does not contain your ChatGPT OAuth session, API keys, Termux control token, or Android signing private key. The installer generates a unique control token for each device and stores it separately in Termux and Trident's private app preferences.
 
@@ -16,7 +16,8 @@ The APK is a public, token-free distribution build. It does not contain your Cha
 - Stores a text-only task checkpoint with the original goal, task graph, completed requirements, verified items, rolling memory and pending action. Screenshots are not written to the task journal.
 - Uses a separate completion audit and evidence ledger; a successful tap or planner claim alone does not mark a goal complete.
 - Uses a leased partial CPU wake lock during active goals and releases it at a terminal state.
-- Uses the account's ChatGPT OAuth connection for GPT-6-Luna screen understanding and planning. No OpenAI Platform API key or local model download is required for this path.
+- Uses ChatGPT/Codex sign-in or an API key from Google Gemini and OpenAI-compatible providers for screen understanding and planning.
+- Discovers and selects vision models; Gemini models that advertise bidirectional generation can use Gemini Live WebSocket mode.
 
 ## Requirements
 
@@ -24,7 +25,7 @@ The APK is a public, token-free distribution build. It does not contain your Cha
 - Termux from the official F-Droid or GitHub distribution. Keep Termux and its add-ons from the same signing source.
 - Node.js 20+, Git, Android platform-tools/ADB, Python and Termux services.
 - Wireless debugging paired with Termux for the Trident installation and ADB fallback.
-- An MCP-capable assistant/host. GPT-6-Luna vision and autonomous planning require an eligible ChatGPT account sign-in.
+- An MCP-capable assistant/host. Codex uses an eligible ChatGPT account sign-in; API-backed providers use their own key and model.
 
 ## Install on Android
 
@@ -66,7 +67,7 @@ The APK is a public, token-free distribution build. It does not contain your Cha
 
 6. Start the MCP server with node src/mcp/server.mjs and register that command as a stdio MCP server in your assistant/host.
 
-7. Connect the ChatGPT account by calling phone_chatgpt_connect, complete sign-in in Chrome, and verify with phone_chatgpt_status. Then check available models with phone_chatgpt_models. Do not copy OAuth files or tokens into the repository.
+7. In Trident, choose **Configure vision model** and either sign in with Codex or paste a provider API key, fetch models, and select one. For Gemini models marked Live-supported, choose between fast streaming and Gemini Live realtime mode. Alternatively, use the existing MCP phone_chatgpt_connect flow.
 
 ## Building Trident from source
 
@@ -75,10 +76,14 @@ The APK can also be rebuilt on the device. Install Android SDK command-line tool
 ~~~sh
 cd trident-companion
 bash scripts/build.sh
-bash scripts/install.sh dist/TridentAdbSmart-3.0.3.apk
+bash scripts/install.sh dist/TridentAdbSmart-3.1.0.apk
 ~~~
 
 The release-signing keystore and passphrase are created in ~/.config/trident-adb-smart/, outside this repository. Keep them private and backed up. The per-device control token is created by the installer, not the build script.
+
+## Vision provider setup
+
+Provider configuration is managed by PCM's authenticated loopback goal API. Gemini uses Google's model catalogue and OpenAI-compatible Chat Completions endpoint for standard streaming; Live-supported Gemini models can instead use Google's bidirectional Live WebSocket API. Other providers can be configured by entering their OpenAI-compatible base URL. Provider model catalogues do not always report image capability consistently, so review fetched model names against the provider's current documentation.
 
 ## Continuous goals
 
@@ -92,7 +97,7 @@ The task graph can hold up to 256 requirements, 500 ordered steps and 1,000 dist
 - The public APK contains no per-device control token. The installer creates a unique token and stores it separately in Termux and Android app-private preferences. Only the Android shell-level bootstrap receiver can provision it.
 - The ChatGPT OAuth session is stored under ~/.config/phone-control-mcp/, outside the checkout.
 - The signing identity is stored under ~/.config/trident-adb-smart/, outside the checkout.
-- Screenshots are handled in memory and zeroed after use; the task journal is text-only. Explicit visual-understanding calls send the selected screenshot to the ChatGPT service.
+- Screenshots are handled in memory and zeroed after use; the task journal is text-only. Vision requests send the selected screenshot to the configured provider.
 - The local Trident and Termux bridge endpoints bind to loopback, not Wi-Fi/LAN.
 
 Read docs/INSTALLATION.md, docs/ARCHITECTURE.md, docs/GOAL_AGENT_ARCHITECTURE.md, docs/PRIVACY.md, and SECURITY.md before using the project.

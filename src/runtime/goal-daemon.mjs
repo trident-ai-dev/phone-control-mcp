@@ -101,6 +101,7 @@ if (recovery.restored) {
 
 const api = await startGoalHttpApi({
   manager,
+  vision,
   logger: message => process.stderr.write(message + "\n")
 });
 

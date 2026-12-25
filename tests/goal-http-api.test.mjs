@@ -61,6 +61,15 @@ test("Trident goal API accepts a goal, exposes task status and reports the final
     assert.equal(recent.status, 200);
     assert.equal(recentBody.tasks[0].taskId, started.taskId);
     assert.equal(recentBody.tasks[0].result.summary, "Goal completed.");
+
+    const unicodeGoal = "界".repeat(5000);
+    const unicodeSubmission = await fetch(base + "/v1/goals", {
+      method: "POST", headers, body: JSON.stringify({ goal: unicodeGoal })
+    });
+    assert.equal(unicodeSubmission.status, 202);
+    const unicodeStarted = await unicodeSubmission.json();
+    await manager.tasks.get(unicodeStarted.taskId).promise;
+    assert.equal(manager.status(unicodeStarted.taskId).status, "completed");
   } finally {
     await api.close();
     await fs.rm(directory, { recursive: true, force: true });

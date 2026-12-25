@@ -24,6 +24,7 @@ export class GoalApiClient {
     }
     const token = await this.tokenPromise;
     if (!/^[A-Za-z0-9_-]{32,128}$/.test(token)) {
+      this.tokenPromise = null;
       const error = new Error("The local Phone Control goal service token is missing");
       error.code = "GOAL_SERVICE_TOKEN_MISSING";
       throw error;

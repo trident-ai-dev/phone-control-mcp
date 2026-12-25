@@ -3,6 +3,12 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
+import {
+  DEFAULT_VISION_CONFIG_FILE,
+  listVisionModels,
+  readVisionProviderConfig,
+  saveVisionProviderConfig
+} from "../vision/provider-config.mjs";
 
 function json(res, status, value) {
   const body = Buffer.from(JSON.stringify(value));
@@ -42,9 +48,11 @@ function authorized(req, token) {
 
 export async function startGoalHttpApi({
   manager,
+  vision = null,
   host = "127.0.0.1",
   port = Number(process.env.PHONE_CONTROL_GOAL_PORT || 18767),
   tokenFile = path.join(os.homedir(), ".config", "trident-adb-smart", "control-token"),
+  visionConfigFile = DEFAULT_VISION_CONFIG_FILE,
   logger = message => process.stderr.write(message + "\n")
 } = {}) {
   if (!manager) throw new TypeError("A GoalSessionManager is required");
@@ -73,6 +81,63 @@ export async function startGoalHttpApi({
           ok: false, error: error.code || "GOAL_START_FAILED", message: String(error.message || error).slice(0, 300),
           ...(error.taskId ? { activeTaskId: error.taskId } : {})
         });
+      }
+    }
+
+    if (req.method === "GET" && url.pathname === "/v1/vision/status") {
+      if (!vision) return json(res, 503, { ok: false, error: "VISION_UNAVAILABLE" });
+      try {
+        return json(res, 200, {
+          ok: true,
+          ...(await vision.status()),
+          config: await readVisionProviderConfig(visionConfigFile).then(config => config
+            ? {
+              mode: config.mode,
+              provider: config.provider || "OpenAI ChatGPT",
+              model: config.model || null,
+              liveMode: config.liveMode === true
+            }
+            : { mode: "codex", provider: "OpenAI ChatGPT", model: "gpt-6-luna" })
+        });
+      } catch (error) {
+        return json(res, 503, { ok: false, error: error.code || "VISION_STATUS_FAILED",
+          message: String(error.message || error).slice(0, 240) });
+      }
+    }
+
+    if (req.method === "POST" && url.pathname === "/v1/vision/models") {
+      try {
+        const body = await readBody(req);
+        const models = await listVisionModels(body);
+        return json(res, 200, { ok: true, models });
+      } catch (error) {
+        return json(res, error.status || 400, { ok: false, error: error.code || "VISION_MODEL_DISCOVERY_FAILED",
+          message: String(error.message || error).slice(0, 240) });
+      }
+    }
+
+    if (req.method === "POST" && url.pathname === "/v1/vision/config") {
+      try {
+        const body = await readBody(req);
+        const config = await saveVisionProviderConfig(body, visionConfigFile);
+        if (vision?.refreshProviderConfig) await vision.refreshProviderConfig();
+        return json(res, 200, { ok: true, config });
+      } catch (error) {
+        return json(res, error.status || 400, { ok: false, error: error.code || "VISION_CONFIG_INVALID",
+          message: String(error.message || error).slice(0, 240) });
+      }
+    }
+
+    if (req.method === "POST" && url.pathname === "/v1/vision/connect") {
+      if (!vision) return json(res, 503, { ok: false, error: "VISION_UNAVAILABLE" });
+      try {
+        await saveVisionProviderConfig({ mode: "codex" }, visionConfigFile);
+        await vision.refreshProviderConfig?.();
+        const result = await vision.connectChatGPT(await readBody(req));
+        return json(res, 200, { ok: true, ...result });
+      } catch (error) {
+        return json(res, error.status || 400, { ok: false, error: error.code || "CODEX_CONNECT_FAILED",
+          message: String(error.message || error).slice(0, 240) });
       }
     }
 

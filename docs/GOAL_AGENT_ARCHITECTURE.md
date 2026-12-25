@@ -1,6 +1,6 @@
-# PCM 1.0.0 Goal Agent Architecture
+# PCM 1.1.0 Goal Agent Architecture
 
-Status: PCM 1.0.0 / Trident 3.0.0
+Status: PCM 1.1.0 / Trident 3.1.0
 
 ## Runtime ownership
 
@@ -10,19 +10,21 @@ One GoalSessionManager is used by both MCP entry points and the Trident goal UI.
 - src/runtime/goal-agent.mjs: continuous planner loop, action executor, action-effect assessment, audit integration and user cancellation.
 - src/runtime/task-ledger.mjs: durable requirement graph, ordered phases/steps and distinct counted-item evidence.
 - src/runtime/task-store.mjs: atomic text-only task journal, rolling memory and active-task recovery.
-- src/runtime/goal-daemon.mjs: composition root for Trident, ADB fallback, GPT-6-Luna and task storage.
-- src/vision/vision-client.mjs: GPT-6-Luna planner and independent completion-audit request.
+- src/runtime/goal-daemon.mjs: composition root for Trident, ADB fallback, selected vision provider and task storage.
+- src/vision/vision-client.mjs: provider-backed planner and independent completion-audit request.
+- src/vision/provider-config.mjs: persisted provider selection and model discovery.
+- src/vision/gemini-live-client.mjs: Gemini Live bidirectional WebSocket requests.
 - Trident AccessibilityBridgeService.java: Android UI observation, event and action layer.
 
 ## Continuous decision cycle
 
 1. PCM captures a fast Accessibility tree and native JPEG screenshot concurrently.
 2. The tree is compacted to up to 120 labelled, editable, actionable or state-bearing nodes per observation; persistent task memory can span hundreds of requirements and hundreds of steps.
-3. GPT-6-Luna receives the original user goal, durable session-memory summary, up to 40 stored facts, task graph, verified ledger, recent action outcomes, current app, screenshot and current Accessibility context.
-4. GPT-6-Luna returns compact JSON containing up to five grounded actions, task-plan extensions, requirement/item progress claims, durable facts and a rolling memory update.
+3. The selected provider receives the original user goal, durable session-memory summary, up to 40 stored facts, task graph, verified ledger, recent action outcomes, current app, screenshot and current Accessibility context.
+4. The selected provider returns compact JSON containing grounded actions, task-plan extensions, requirement/item progress claims, durable facts and a rolling memory update.
 5. PCM validates and resolves each action against the latest tree, dispatches it through Trident and captures a fresh Accessibility tree after the operation.
 6. PCM records Android dispatch success separately from action-effect status. An accepted click is not proof of the requested semantic outcome.
-7. An independent GPT-6-Luna audit checks the current screenshot/tree, task graph, ledger and recent evidence. Verified requirements/items remain in the durable ledger across later decisions; an explicit contradictory audit result can reopen them.
+7. An independent audit from the selected provider checks the current screenshot/tree, task graph, ledger and recent evidence. Verified requirements/items remain in the durable ledger across later decisions; an explicit contradictory audit result can reopen them.
 8. If the task explicitly requires returning to Trident, PCM verifies the requested work first, then launches Trident and verifies the foreground package before terminal completion.
 
 ## Long-horizon memory model
@@ -31,7 +33,7 @@ The durable state has four complementary parts:
 
 - Task graph: overall objective, up to 256 checkable requirements and up to 500 ordered steps/phases. It is extended as the workflow reveals more sub-work. Counted distinct items are retained up to 1,000 stable IDs.
 - Requirement/item ledger: completion status and concise evidence. Counted tasks use stable distinct IDs; the host keeps item counts and verified evidence across many audit turns.
-- Rolling memory summary: up to 4,000 characters describing what has been completed, key facts, current sub-goal, open requirements, constraints/blockers and the exact next step. GPT-6-Luna updates it as the task evolves.
+- Rolling memory summary: up to 4,000 characters describing what has been completed, key facts, current sub-goal, open requirements, constraints/blockers and the exact next step. The selected provider updates it as the task evolves.
 - Fact memory and journal: up to 40 durable facts, a bounded text journal, recent action outcomes and a checkpointed pending action.
 
 These are stored atomically under the PCM task directory. They are not regenerated from only the most recent screen after a restart.

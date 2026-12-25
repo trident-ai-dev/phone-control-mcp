@@ -1,8 +1,18 @@
-# OpenAI Codex vision provider
+# Vision providers
 
-Phone Control MCP uses a lightweight Codex-compatible OAuth client implemented directly in Node.js. It signs in with the user's ChatGPT account through the Codex OAuth flow and sends text and screenshot requests to the Codex Responses backend. It does not install Codex CLI, a Python runtime, an SDK, or a local model.
+PCM supports ChatGPT/Codex OAuth and API-key providers. API configuration is selected in Trident's **Configure vision model** flow and stored by the PCM goal daemon.
 
-The MCP remains a phone-control tool server: the MCP host/assistant owns task planning and selects phone actions. The optional `phone_visual_understanding` tool uses the selected Codex model to interpret a screenshot or Accessibility hierarchy.
+## Gemini and OpenAI-compatible API providers
+
+Choose Google Gemini or an OpenAI-compatible provider, paste its API key and fetch its model catalogue. Gemini uses Google's model catalogue and OpenAI-compatible Chat Completions endpoint. Other providers can supply a custom OpenAI-compatible base URL; the model and key are used for streaming goal planning, verification, and screen interpretation.
+
+Gemini models whose catalogue advertises `bidiGenerateContent` can select **Gemini Live realtime** after model selection. That mode uses the Gemini Live bidirectional WebSocket protocol and sends each current prompt/screenshot as a turn. It requires Node.js 21 or newer for built-in WebSocket support. Other selected models use standard streaming Chat Completions. A provider catalogue may not reliably declare image capability for every model; confirm model capabilities with the provider.
+
+## ChatGPT/Codex OAuth provider
+
+The lightweight Codex-compatible OAuth client is implemented directly in Node.js. It signs in with the user's ChatGPT account through the Codex OAuth flow and sends text and screenshot requests to the Codex Responses backend. It does not install Codex CLI, a Python runtime, an SDK, or a local model.
+
+The MCP remains a phone-control tool server: the MCP host/assistant owns task planning and selects phone actions. The optional `phone_visual_understanding` tool uses the selected provider to interpret a screenshot or Accessibility hierarchy.
 
 ## Connect the ChatGPT account
 

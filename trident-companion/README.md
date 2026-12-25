@@ -1,11 +1,11 @@
-# Trident Android 3.0.3
+# Trident Android 3.1.0
 
 Package: dev.trident.adbsmart
-Version: 3.0.3 (versionCode 303)
+Version: 3.1.0 (versionCode 310)
 Minimum Android: API 29 (Accessibility screenshots/paired observations require API 30+; API 29 uses the PCM ADB screenshot fallback)
 Target/compile SDK: API 36
 
-Trident is the native Android I/O companion for Phone Control MCP 1.0.0. PCM runs in Termux. GPT-6-Luna is called by PCM, not by the APK.
+Trident is the native Android I/O companion for Phone Control MCP 1.1.0. PCM runs in Termux and calls the selected vision provider; model credentials are configured through PCM, not embedded in the APK.
 
 ## Android services
 
@@ -15,6 +15,7 @@ Trident is the native Android I/O companion for Phone Control MCP 1.0.0. PCM run
 - NotificationBridgeService: current Android notification snapshot.
 - BootReceiver / ServiceRestartReceiver: link-service recovery.
 - Termux service phone-control-goal-agent: runs PCM's continuous goal manager.
+- MainActivity vision setup: Codex sign-in or API-key model discovery/selection, including Gemini Live for models that advertise bidirectional generation.
 
 ## Goal behavior
 
@@ -48,4 +49,4 @@ Accessibility events retain only type, package, class, window ID, sequence and t
     bash scripts/build.sh
     bash scripts/install.sh
 
-The APK is written to dist/TridentAdbSmart-3.0.3.apk. Enable Trident's Accessibility service in Android Settings after installation.
+The APK is written to dist/TridentAdbSmart-3.1.0.apk. Enable Trident's Accessibility service in Android Settings after installation.

@@ -54,7 +54,7 @@ The build script creates or reuses only the Android signing identity outside the
 - $HOME/.config/trident-adb-smart/release.jks
 - $HOME/.config/trident-adb-smart/release.pass
 
-Back up the signing keystore and passphrase securely. Never commit or share them. The APK is written to trident-companion/dist/TridentAdbSmart-VERSION.apk. The build does not embed a Termux control token or any ChatGPT OAuth credential.
+Back up the signing keystore and passphrase securely. Never commit or share them. The APK is written to trident-companion/dist/TridentAdbSmart-VERSION.apk. The build does not embed a Termux control token, API key, or ChatGPT OAuth credential.
 
 ## 5. Pair ADB and install
 

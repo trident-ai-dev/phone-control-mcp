@@ -71,3 +71,22 @@ test("GoalApiClient reports a clear service-unavailable error when the daemon is
     await assert.rejects(client.start("Open Chrome"), error => error.code === "GOAL_SERVICE_UNAVAILABLE");
   });
 });
+
+test("GoalApiClient retries token loading after the token file becomes available", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "pcm-goal-client-token-retry-"));
+  const tokenFile = path.join(directory, "control-token");
+  try {
+    const client = new GoalApiClient({
+      tokenFile,
+      fetchImpl: async () => new Response(JSON.stringify({ ok: true, taskId: "task-retry" }), {
+        status: 202, headers: { "content-type": "application/json" }
+      })
+    });
+    await assert.rejects(client.start("Open Chrome"), error => error.code === "GOAL_SERVICE_TOKEN_MISSING");
+    await fs.writeFile(tokenFile, "trident-test-token-0123456789abcdefghijklmnop");
+    const result = await client.start("Open Chrome");
+    assert.equal(result.taskId, "task-retry");
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});

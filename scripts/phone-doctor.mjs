@@ -44,13 +44,11 @@ const visionReady = visionStatus?.configured === true;
 
 let status = "PHONE_CONTROL_READY";
 if (!phoneReady) status = !bridgeReady ? "TRIDENT_BRIDGE_NOT_READY" : "ACCESSIBILITY_NOT_ENABLED";
-else if (!goalAgentReady) status = "PHONE_CONTROL_READY_GOAL_AGENT_UNAVAILABLE";
-else if (!visionReady) status = "PHONE_CONTROL_READY_GPT6_CONNECTION_REQUIRED";
 
 const report = {
   project: "phone-control-mcp",
-  version: "1.0.0",
-  tridentVersion: "3.0.0",
+  version: "1.0.2",
+  tridentVersion: "3.0.3",
   status,
   ready: phoneReady,
   primaryControlReady,
@@ -87,4 +85,4 @@ const report = {
   blocker: tridentError || (!goalAgentReady ? goalService : null)
 };
 console.log(JSON.stringify(report, null, 2));
-if (!phoneReady || !goalAgentReady) process.exitCode = 2;
+if (!phoneReady) process.exitCode = 2;

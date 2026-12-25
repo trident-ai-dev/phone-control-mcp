@@ -15,7 +15,7 @@ function json(res, status, value) {
   res.end(body);
 }
 
-async function readBody(req, maxBytes = 8192) {
+async function readBody(req, maxBytes = 32 * 1024) {
   const chunks = [];
   let size = 0;
   for await (const chunk of req) {

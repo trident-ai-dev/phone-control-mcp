@@ -264,7 +264,7 @@ async function phoneHealth() {
     // Keep phone transport health separate from autonomous-agent health.
     // The MCP health call remains useful even if the background goal daemon is stopped.
     ok: primaryControlReady || adbFallbackReady,
-    version: "1.0.1",
+    version: "1.0.2",
     primaryControlReady, adbFallbackReady, goalAgentReady,
     autonomousGoal: {
       enabled: goalAgentReady,
@@ -654,7 +654,7 @@ async function handle(message) {
       protocolVersion: requestedVersion === SUPPORTED_PROTOCOL_VERSION
         ? requestedVersion : SUPPORTED_PROTOCOL_VERSION,
       capabilities: { tools: {} },
-      serverInfo: { name: "phone-control-mcp", version: "1.0.1" }
+      serverInfo: { name: "phone-control-mcp", version: "1.0.2" }
     });
     return;
   }

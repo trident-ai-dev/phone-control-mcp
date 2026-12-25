@@ -4,19 +4,20 @@ import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createFakeAdbRunner } from "./fake-adb-runner.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
 
 function runMcp(messages, { tridentUrl = "http://127.0.0.1:1", adbPath = null } = {}) {
   return new Promise((resolve, reject) => {
-    const fakeAdb = path.join(root, "fixtures", "fake-adb.sh");
+    const fakeAdb = adbPath ? null : createFakeAdbRunner();
     const child = spawn(process.execPath, [path.join(root, "src/mcp/server.mjs")], {
       cwd: root,
       env: {
         ...process.env,
         HOME: path.join(root, ".pcm-test-home"),
-        PHONE_CONTROL_ADB: adbPath || fakeAdb,
+        PHONE_CONTROL_ADB: adbPath || fakeAdb.path,
         PHONE_CONTROL_TRIDENT_URL: tridentUrl,
         PHONE_CONTROL_VISION_SECRET_FILES: `${path.join(root, "missing-one.json")}${path.delimiter}${path.join(root, "missing-two.json")}`
       },
@@ -32,10 +33,12 @@ function runMcp(messages, { tridentUrl = "http://127.0.0.1:1", adbPath = null } 
     child.stderr.on("data", chunk => stderr.push(chunk));
     child.on("error", error => {
       clearTimeout(timer);
+      fakeAdb?.cleanup();
       reject(error);
     });
     child.on("close", code => {
       clearTimeout(timer);
+      fakeAdb?.cleanup();
       if (code !== 0) {
         reject(new Error(`MCP server exited ${code}: ${Buffer.concat(stderr).toString("utf8")}`));
         return;
@@ -62,7 +65,7 @@ test("MCP initializes and exposes ADB plus Trident hybrid tools", async () => {
   assert.equal(responses.length, 4);
   const byId = id => responses.find(response => response.id === id);
   assert.equal(byId(1).result.serverInfo.name, "phone-control-mcp");
-  assert.equal(byId(1).result.serverInfo.version, "1.0.1");
+  assert.equal(byId(1).result.serverInfo.version, "1.0.2");
 
   const actionSchema = byId(2).result.tools.find(tool => tool.name === "phone_ui_action").inputSchema;
   assert.equal(actionSchema.properties.serial.type, "string",
@@ -93,6 +96,7 @@ test("MCP initializes and exposes ADB plus Trident hybrid tools", async () => {
   ]);
 
   const health = JSON.parse(byId(3).result.content[0].text);
+  assert.equal(health.version, "1.0.2");
   assert.equal(health.adb.devices[0].serial, "MOCKSERIAL");
   assert.equal(health.trident.available, false);
   assert.equal(health.vision.configured, false);

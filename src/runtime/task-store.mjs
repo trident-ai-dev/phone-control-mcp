@@ -13,6 +13,14 @@ function scrub(value, max = 220) {
     .replace(/\b\d{12}\b/g, "[id-number]");
 }
 
+async function readDirectory(directory) {
+  try { return await fs.readdir(directory); }
+  catch (error) {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  }
+}
+
 function serializedLocation(item) {
   const result = {};
   for (const key of ["resolvedPath", "proposedPath"]) {
@@ -193,15 +201,24 @@ export class TaskStore {
 
   async loadActive() {
     await this.init();
-    const names = await fs.readdir(this.directory).catch(() => []);
+    const names = await readDirectory(this.directory);
     const records = [];
     for (const name of names) {
       if (!/^[0-9a-f-]{36}\.json$/i.test(name)) continue;
+      let text;
+      try { text = await fs.readFile(path.join(this.directory, name), "utf8"); }
+      catch (error) {
+        if (error.code === "ENOENT") continue;
+        throw error;
+      }
+      let value;
       try {
-        const value = JSON.parse(await fs.readFile(path.join(this.directory, name), "utf8"));
-        if (value?.schemaVersion !== 1 || !value.taskId || !value.goal) continue;
-        if (["queued", "running"].includes(value.status)) records.push(value);
-      } catch { }
+        value = JSON.parse(text);
+      } catch {
+        continue;
+      }
+      if (value?.schemaVersion !== 1 || !value.taskId || !value.goal) continue;
+      if (["queued", "running"].includes(value.status)) records.push(value);
     }
     return records.sort((a, b) => String(a.updatedAt).localeCompare(String(b.updatedAt)));
   }
@@ -213,7 +230,7 @@ export class TaskStore {
 
   async metrics() {
     await this.init();
-    const names = await fs.readdir(this.directory).catch(() => []);
+    const names = await readDirectory(this.directory);
     return { directory: this.directory, records: names.filter(name => name.endsWith(".json")).length };
   }
 }

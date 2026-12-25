@@ -113,3 +113,27 @@ test("task store serializes rapid concurrent checkpoints and preserves the newes
     await fs.rm(directory, { recursive: true, force: true });
   }
 });
+
+test("task store surfaces inaccessible recovery paths instead of treating them as empty", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "pcm-task-store-invalid-"));
+  try {
+    const store = await new TaskStore({ directory }).init();
+    await fs.rmdir(directory);
+    await fs.writeFile(directory, "not a directory");
+    await assert.rejects(store.loadActive(), error => error.code === "ENOTDIR");
+    await assert.rejects(store.metrics(), error => error.code === "ENOTDIR");
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("task store surfaces record read errors instead of silently skipping them", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "pcm-task-store-record-"));
+  try {
+    const store = await new TaskStore({ directory }).init();
+    await fs.mkdir(path.join(directory, "c36a25da-5d14-4e58-8f4f-4d3f9938de10.json"));
+    await assert.rejects(store.loadActive(), error => error.code === "EISDIR");
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});

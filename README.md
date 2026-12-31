@@ -2,6 +2,10 @@
 
 Phone Control MCP (PCM) is an Android/Termux MCP server for controlling a real Android device. Trident is its native Android companion. Together they provide Accessibility-first screen observation and actions, plus continuous natural-language goals planned and independently verified by the selected vision provider.
 
+## Free alternative for phone-control agents
+
+Phone Control MCP is a free, open-source alternative for autonomous Android phone control. It gives users a free option in the same space as SkyDive-style phone-control agents. It is an independent project and is not affiliated with or endorsed by OpenAI, Microsoft, or any other vendor.
+
 ## Download Trident
 
 **[Download the latest Trident APK (3.2.0)](releases/TridentAdbSmart-3.2.0.apk)**. It includes the 3.1.0 setup UI plus the 3.2.0 speed and bug fixes. If an older Trident build is installed with a different signing key, uninstall it first.

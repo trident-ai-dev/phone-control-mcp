@@ -440,7 +440,17 @@ export class AdbClient {
           timeoutMs: 5000, maxBytes: 4096
         });
       }
-      args = value.length ? ["input", "text", value.replace(/%/g, "%25").replace(/\s/g, "%s")] : null;
+      // `adb shell` joins the arguments and runs them through the device shell.
+      // Wrap the text in single quotes so shell metacharacters such as &, ;, $,
+      // quotes and parentheses arrive as literal text. Only spaces need the
+      // `input text` %s escape; a literal % must stay unchanged.
+      if (value.length) {
+        const encoded = value.replace(/\s/g, "%s");
+        const shellQuoted = "'" + encoded.replace(/'/g, "'\\''") + "'";
+        args = ["input", "text", shellQuoted];
+      } else {
+        args = null;
+      }
     } else {
       throw new PhoneControlError("INVALID_ACTION", "Unsupported ADB UI fallback action: " + (action || "(empty)"));
     }

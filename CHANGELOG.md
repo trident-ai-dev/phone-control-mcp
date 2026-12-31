@@ -12,6 +12,8 @@
 - Fix: stderr capture no longer copies the whole buffer for every chunk.
 - Fix: MCP server and phone doctor report the real package version (1.2.0) instead of the stale 1.0.2; Trident reports 3.2.0.
 - Fix: the snapshot ring no longer keeps base64 screenshot data in memory.
+- Fix: ADB fallback text entry now shell-quotes text with special characters (&, ;, $, quotes) and no longer corrupts a literal `%`.
+- Fix: screen snapshots now share the UI action queue, so a snapshot no longer runs in the middle of an action.
 - Rebuilt and signed the Trident 3.2.0 APK and published it in `releases/`.
 
 ## 1.1.0 — 2026-12-24 / Trident 3.1.0

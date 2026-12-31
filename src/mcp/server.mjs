@@ -623,10 +623,11 @@ async function callTool(name, args = {}) {
   }
   if (name === "phone_chatgpt_models") return visionClient.chatGPTModels();
   if (name === "phone_visual_understanding") return phoneVisualUnderstanding(args);
-  if (name === "phone_snapshot") return phoneSnapshot(args);
+  if (name === "phone_snapshot") return serializeUiAction(() => phoneSnapshot(args));
   if (name === "phone_accessibility_status") return trident.status();
   if (name === "phone_accessibility_snapshot") {
-    return remember(await getControlSnapshot({ serial: args.serial }));
+    // Share the UI queue so a snapshot never runs in the middle of an action.
+    return serializeUiAction(async () => remember(await getControlSnapshot({ serial: args.serial })));
   }
   if (name === "phone_ui_action") {
     const snapshot = args.snapshotId ? snapshots.get(args.snapshotId) : null;

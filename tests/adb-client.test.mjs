@@ -100,7 +100,7 @@ test("performUiAutomatorAction focuses the selected edit field and replaces old 
     ["-s", "SERIAL", "shell", "input", "tap", "300", "300"],
     ["-s", "SERIAL", "shell", "input", "keyevent", "123"],
     ["-s", "SERIAL", "shell", "input", "keyevent", "67", "67", "67"],
-    ["-s", "SERIAL", "shell", "input", "text", "new%squery"]
+    ["-s", "SERIAL", "shell", "input", "text", "'new%squery'"]
   ]);
 });
 
@@ -307,4 +307,14 @@ test("withObservation starts screenshot and hierarchy capture concurrently", asy
   releaseScreenshot();
   releaseHierarchy();
   assert.equal(await pending, "Home");
+});
+
+test("performUiAutomatorAction shell-quotes text with metacharacters and keeps literal percent signs", async () => {
+  const calls = [];
+  const client = new AdbClient({ runner: async (_file, args) => { calls.push(args); return { stdout: Buffer.alloc(0), stderr: "", code: 0 }; } });
+  const tree = { displayBounds: { left: 0, top: 0, right: 1080, bottom: 2400 }, nodes: [
+    { path: [0], editable: true, enabled: true, visible: true, text: "", bounds: { left: 0, top: 0, right: 100, bottom: 100 } }
+  ] };
+  await client.performUiAutomatorAction("SERIAL", { action: "set_text", path: [0], text: "a&b; it's 50% $HOME" }, tree);
+  assert.deepEqual(calls.at(-1), ["-s", "SERIAL", "shell", "input", "text", "'a&b;%sit'\\''s%s50%%s$HOME'"]);
 });

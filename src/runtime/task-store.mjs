@@ -185,8 +185,10 @@ export class TaskStore {
       const temporary = target + ".tmp-" + process.pid;
       const handle = await fs.open(temporary, "w", 0o600);
       try {
+        // Write to a temporary file and rename atomically. Skipping fsync on
+        // every checkpoint avoids a disk flush per goal step; the rename still
+        // keeps the saved record complete and readable after a daemon restart.
         await handle.writeFile(JSON.stringify(snapshot), "utf8");
-        await handle.sync();
       } finally {
         await handle.close();
       }

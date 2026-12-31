@@ -14,6 +14,7 @@
 - Fix: the snapshot ring no longer keeps base64 screenshot data in memory.
 - Fix: ADB fallback text entry now shell-quotes text with special characters (&, ;, $, quotes) and no longer corrupts a literal `%`.
 - Fix: screen snapshots now share the UI action queue, so a snapshot no longer runs in the middle of an action.
+- Speed: goal task checkpoints write atomically without an fsync per save, removing a disk flush from every goal step.
 - Rebuilt and signed the Trident 3.2.0 APK and published it in `releases/`.
 
 ## 1.1.0 — 2026-12-24 / Trident 3.1.0

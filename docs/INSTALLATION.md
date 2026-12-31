@@ -42,7 +42,7 @@ cd ~/phone-control-mcp/trident-companion
 scripts/build.sh
 ```
 
-You can use the published [Trident 3.0.3 APK](../releases/TridentAdbSmart-3.0.3.apk), or build it yourself:
+You can use the published [Trident 3.2.0 APK](../releases/TridentAdbSmart-3.2.0.apk), or build it yourself:
 
 ~~~sh
 cd ~/phone-control-mcp/trident-companion
@@ -70,7 +70,7 @@ Then install the app and its Termux helpers. With the published APK:
 
 ~~~sh
 cd ~/phone-control-mcp
-bash trident-companion/scripts/install.sh releases/TridentAdbSmart-3.0.3.apk
+bash trident-companion/scripts/install.sh releases/TridentAdbSmart-3.2.0.apk
 ~~~
 
 Or, after a local build, run bash scripts/install.sh from trident-companion/. The installer creates a random per-device token at $HOME/.config/trident-adb-smart/control-token, installs the Termux service scripts, and sends that token to Trident through the explicit receiver protected by Android's android.permission.DUMP permission. Trident stores it in app-private SharedPreferences. The shared token is therefore not part of the distributed APK.

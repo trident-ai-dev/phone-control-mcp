@@ -1,6 +1,6 @@
 # Trident Android release
 
-The public APK is TridentAdbSmart-3.0.3.apk.
+The public APK is TridentAdbSmart-3.2.0.apk. TridentAdbSmart-3.0.3.apk is kept as the previous release.
 
 Verify the downloaded APK from the repository root:
 

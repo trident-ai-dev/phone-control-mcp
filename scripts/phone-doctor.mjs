@@ -1,8 +1,11 @@
+import { createRequire } from "node:module";
 import { AdbClient } from "../src/adb/adb-client.mjs";
 import { TridentBridgeClient } from "../src/adb/trident-bridge.mjs";
 import { VisionClient } from "../src/vision/vision-client.mjs";
 import { GoalApiClient } from "../src/runtime/goal-api-client.mjs";
 
+const PACKAGE_VERSION = createRequire(import.meta.url)("../package.json").version;
+const TRIDENT_VERSION = "3.2.0";
 const adb = new AdbClient();
 const trident = new TridentBridgeClient();
 const vision = new VisionClient();
@@ -47,8 +50,8 @@ if (!phoneReady) status = !bridgeReady ? "TRIDENT_BRIDGE_NOT_READY" : "ACCESSIBI
 
 const report = {
   project: "phone-control-mcp",
-  version: "1.0.2",
-  tridentVersion: "3.0.3",
+  version: PACKAGE_VERSION,
+  tridentVersion: TRIDENT_VERSION,
   status,
   ready: phoneReady,
   primaryControlReady,

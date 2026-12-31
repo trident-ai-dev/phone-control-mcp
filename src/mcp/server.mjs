@@ -1,5 +1,6 @@
 import readline from "node:readline";
-import { AdbClient, PhoneControlError, parseUiHierarchy } from "../adb/adb-client.mjs";
+import { createRequire } from "node:module";
+import { AdbClient, PhoneControlError } from "../adb/adb-client.mjs";
 import { TridentBridgeClient, canFallbackAction } from "../adb/trident-bridge.mjs";
 import { randomUUID } from "node:crypto";
 import { VisionClient } from "../vision/vision-client.mjs";
@@ -7,6 +8,7 @@ import { screenFingerprint } from "../runtime/snapshot-fingerprint.mjs";
 import { GoalApiClient } from "../runtime/goal-api-client.mjs";
 import { withUiActionLock } from "../runtime/ui-action-lock.mjs";
 
+const PACKAGE_VERSION = createRequire(import.meta.url)("../../package.json").version;
 const adb = new AdbClient();
 const trident = new TridentBridgeClient();
 const visionClient = new VisionClient();
@@ -26,13 +28,13 @@ const FALLBACK_CODES = new Set([
   "IllegalStateException"
 ]);
 const snapshots = new Map();
-let lastSnapshot = null;
 function remember(snapshot) {
   const snapshotId = randomUUID().slice(0, 8);
   const stored = snapshot.nodes ? snapshot : { ...snapshot, nodes: snapshot.elements };
+  // Do not keep the base64 screenshot in the snapshot ring; it is returned once to the caller.
+  delete stored[IMAGE];
   snapshots.set(snapshotId, stored);
   if (snapshots.size > 4) snapshots.delete(snapshots.keys().next().value);
-  lastSnapshot = stored;
   return { snapshotId, ...snapshot };
 }
 
@@ -264,7 +266,7 @@ async function phoneHealth() {
     // Keep phone transport health separate from autonomous-agent health.
     // The MCP health call remains useful even if the background goal daemon is stopped.
     ok: primaryControlReady || adbFallbackReady,
-    version: "1.0.2",
+    version: PACKAGE_VERSION,
     primaryControlReady, adbFallbackReady, goalAgentReady,
     autonomousGoal: {
       enabled: goalAgentReady,
@@ -536,7 +538,7 @@ async function phoneUiActionAndObserve(args = {}, suppliedSnapshot = null) {
     || (args.snapshotId ? snapshots.get(args.snapshotId) : null)
     || args.beforeSnapshot || null;
   const { snapshotId, beforeSnapshot: ignoredSnapshot, visualTask: ignoredVisualTask,
-    detail: ignoredDetail, serial: ignoredSerial, ...action } = args;
+    detail: ignoredDetail, ...action } = args;
   action.action = action.action || action.type || action.name || "";
   const actionResult = await performPhoneAction(action, beforeSnapshot);
 
@@ -654,7 +656,7 @@ async function handle(message) {
       protocolVersion: requestedVersion === SUPPORTED_PROTOCOL_VERSION
         ? requestedVersion : SUPPORTED_PROTOCOL_VERSION,
       capabilities: { tools: {} },
-      serverInfo: { name: "phone-control-mcp", version: "1.0.2" }
+      serverInfo: { name: "phone-control-mcp", version: PACKAGE_VERSION }
     });
     return;
   }

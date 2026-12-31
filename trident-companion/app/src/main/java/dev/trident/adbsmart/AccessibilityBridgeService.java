@@ -44,6 +44,11 @@ public final class AccessibilityBridgeService extends AccessibilityService {
         thread.setDaemon(true);
         return thread;
     });
+    private final ExecutorService pairedExecutor = Executors.newCachedThreadPool(r -> {
+        Thread thread = new Thread(r, "trident-paired-screenshot");
+        thread.setDaemon(true);
+        return thread;
+    });
     private volatile String lastWindowRootDiagnostics = "not-checked";
     @Override public void onServiceConnected() {
         super.onServiceConnected();
@@ -122,6 +127,7 @@ public final class AccessibilityBridgeService extends AccessibilityService {
             screenshotLock.notifyAll();
         }
         screenshotExecutor.shutdownNow();
+        pairedExecutor.shutdownNow();
         if (BridgeState.accessibilityService == this) BridgeState.accessibilityService = null;
         super.onDestroy();
     }
@@ -295,9 +301,7 @@ public final class AccessibilityBridgeService extends AccessibilityService {
         for (int attempt = 0; attempt < 2; attempt++) {
             long beforeSequence = BridgeState.lastAccessibilityEventSequence;
             FutureTask<byte[]> screenshotTask = new FutureTask<>(() -> captureScreenshotJpeg(1024, 82));
-            Thread screenshotThread = new Thread(screenshotTask, "trident-paired-screenshot");
-            screenshotThread.setDaemon(true);
-            screenshotThread.start();
+            pairedExecutor.execute(screenshotTask);
 
             JSONObject tree;
             try { tree = snapshot(true); }
@@ -885,7 +889,9 @@ public final class AccessibilityBridgeService extends AccessibilityService {
                 }
                 long now = System.nanoTime();
                 if (quietUntil > 0 && now >= quietUntil) break;
-                if (quietUntil == 0 && now >= deadline - TimeUnit.MILLISECONDS.toNanos(budgetMs - Math.min(budgetMs, 180))) break;
+                // A settled screen produces no Accessibility event. Use a short probe
+                // window instead of blocking every action for a fixed 180 ms.
+                if (quietUntil == 0 && now >= deadline - TimeUnit.MILLISECONDS.toNanos(budgetMs - Math.min(budgetMs, 60))) break;
                 long remaining = deadline - now;
                 if (quietUntil == 0) remaining = Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(20));
                 if (remaining <= 0) break;

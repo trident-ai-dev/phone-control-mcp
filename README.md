@@ -1,10 +1,10 @@
-# Phone Control MCP 1.1.0 + Trident Android 3.1.0
+# Phone Control MCP 1.2.0 + Trident Android 3.2.0
 
 Phone Control MCP (PCM) is an Android/Termux MCP server for controlling a real Android device. Trident is its native Android companion. Together they provide Accessibility-first screen observation and actions, plus continuous natural-language goals planned and independently verified by the selected vision provider.
 
 ## Download Trident
 
-**[Download the latest published Trident APK (3.0.3)](releases/TridentAdbSmart-3.0.3.apk)**. It predates the 3.1.0 setup UI; build the current source below to use the new onboarding screens.
+**[Download the latest Trident APK (3.2.0)](releases/TridentAdbSmart-3.2.0.apk)**. It includes the 3.1.0 setup UI plus the 3.2.0 speed and bug fixes. If an older Trident build is installed with a different signing key, uninstall it first.
 
 The APK is a public, token-free distribution build. It does not contain your ChatGPT OAuth session, API keys, Termux control token, or Android signing private key. The installer generates a unique control token for each device and stores it separately in Termux and Trident's private app preferences.
 
@@ -50,7 +50,7 @@ The APK is a public, token-free distribution build. It does not contain your Cha
 3. Install the downloaded APK and Termux bridge helpers:
 
    ~~~sh
-   bash trident-companion/scripts/install.sh releases/TridentAdbSmart-3.0.3.apk
+   bash trident-companion/scripts/install.sh releases/TridentAdbSmart-3.2.0.apk
    ~~~
 
    The installer creates a random per-device token at ~/.config/trident-adb-smart/control-token, installs the Termux services, provisions the token into Trident through an Android shell-only receiver, and starts the app. The token is not compiled into the distributed APK.
@@ -76,7 +76,7 @@ The APK can also be rebuilt on the device. Install Android SDK command-line tool
 ~~~sh
 cd trident-companion
 bash scripts/build.sh
-bash scripts/install.sh dist/TridentAdbSmart-3.1.0.apk
+bash scripts/install.sh dist/TridentAdbSmart-3.2.0.apk
 ~~~
 
 The release-signing keystore and passphrase are created in ~/.config/trident-adb-smart/, outside this repository. Keep them private and backed up. The per-device control token is created by the installer, not the build script.

@@ -23,6 +23,7 @@ function runProcess(file, args, { timeoutMs = 15000, maxBytes = 16 * 1024 * 1024
     const stdout = [];
     const stderr = [];
     let bytes = 0;
+    let stderrBytes = 0;
     let settled = false;
 
     const clearCapturedChunks = () => {
@@ -60,7 +61,12 @@ function runProcess(file, args, { timeoutMs = 15000, maxBytes = 16 * 1024 * 1024
       stdout.push(chunk);
     });
     child.stderr.on("data", chunk => {
-      if (Buffer.concat(stderr).length < 64 * 1024) stderr.push(chunk);
+      // Keep only the first 64 KiB of diagnostics without re-copying the buffer per chunk.
+      if (stderrBytes >= 64 * 1024) return;
+      const room = 64 * 1024 - stderrBytes;
+      const kept = chunk.length > room ? chunk.subarray(0, room) : chunk;
+      stderr.push(kept);
+      stderrBytes += kept.length;
     });
     child.on("close", code => {
       if (settled) return;
@@ -225,7 +231,6 @@ export class AdbClient {
   }
 
   async getDeviceProperties(serial) {
-    const props = {};
     const keys = [
       "ro.product.manufacturer",
       "ro.product.model",
@@ -235,12 +240,16 @@ export class AdbClient {
       "ro.soc.model",
       "ro.hardware"
     ];
-    for (const key of keys) {
-      try {
-        props[key] = (await this.shell(serial, ["getprop", key])).toString("utf8").trim();
-      } catch {
-        props[key] = null;
+    const props = Object.fromEntries(keys.map(key => [key, null]));
+    try {
+      // One shell round trip instead of seven sequential getprop calls.
+      const output = (await this.shell(serial, ["getprop"])).toString("utf8");
+      for (const line of output.split(/\r?\n/)) {
+        const match = line.match(/^\[([^\]]+)\]\s*:\s*\[(.*)\]$/);
+        if (match && Object.hasOwn(props, match[1])) props[match[1]] = match[2] || null;
       }
+    } catch {
+      // Keep null properties when the device is unreachable; callers handle null values.
     }
     return props;
   }
@@ -300,18 +309,49 @@ export class AdbClient {
   async performUiAutomatorAction(serial, payload, snapshot) {
     const action = String(payload?.action || "").toLowerCase();
     const nodes = Array.isArray(snapshot?.nodes) ? snapshot.nodes : [];
-    const display = snapshot?.displayBounds || {
-      left: 0, top: 0,
-      right: Math.max(1, ...nodes.map(node => Number(node.bounds?.right) || 0)),
-      bottom: Math.max(1, ...nodes.map(node => Number(node.bounds?.bottom) || 0))
+    let inferredRight = 0;
+    let inferredBottom = 0;
+    for (const node of nodes) {
+      const right = Number(node.bounds?.right) || 0;
+      const bottom = Number(node.bounds?.bottom) || 0;
+      if (right > inferredRight) inferredRight = right;
+      if (bottom > inferredBottom) inferredBottom = bottom;
+    }
+    const rawDisplay = snapshot?.displayBounds || {
+      left: 0, top: 0, right: inferredRight, bottom: inferredBottom
     };
+    const display = {
+      left: Number.isFinite(Number(rawDisplay.left)) ? Number(rawDisplay.left) : 0,
+      top: Number.isFinite(Number(rawDisplay.top)) ? Number(rawDisplay.top) : 0,
+      right: Number(rawDisplay.right) > 0 ? Number(rawDisplay.right) : Math.max(1, inferredRight),
+      bottom: Number(rawDisplay.bottom) > 0 ? Number(rawDisplay.bottom) : Math.max(1, inferredBottom)
+    };
+    if (display.right <= display.left) display.right = display.left + 1;
+    if (display.bottom <= display.top) display.bottom = display.top + 1;
     const duration = Number.isInteger(payload?.durationMs) ? Math.max(80, Math.min(10000, payload.durationMs)) : 850;
+    // Match Trident's coordinate handling: normalized digits (0..1) and
+    // normalized_1000 (0..1000) are mapped into the current display bounds.
+    const coordinateSpace = String(payload?.coordinateSpace || "").trim().toLowerCase();
+    const normalized = payload?.normalized === true || coordinateSpace === "normalized"
+      || coordinateSpace === "normalized_1000";
+    const normalizedDivisor = coordinateSpace === "normalized_1000" ? 1000 : 1;
     const point = (x, y) => {
-      if (!Number.isFinite(x) || !Number.isFinite(y) || x < display.left || y < display.top
-          || x >= display.right || y >= display.bottom) {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        throw new PhoneControlError("INVALID_ACTION", "ADB fallback gesture requires finite coordinates");
+      }
+      let px = x;
+      let py = y;
+      if (normalized) {
+        const width = display.right - display.left;
+        const height = display.bottom - display.top;
+        px = display.left + (x / normalizedDivisor) * width;
+        py = display.top + (y / normalizedDivisor) * height;
+        px = Math.max(display.left, Math.min(display.right - 1, px));
+        py = Math.max(display.top, Math.min(display.bottom - 1, py));
+      } else if (x < display.left || y < display.top || x >= display.right || y >= display.bottom) {
         throw new PhoneControlError("INVALID_ACTION", "ADB fallback gesture coordinates are outside the current display");
       }
-      return [Math.round(x), Math.round(y)];
+      return [Math.round(px), Math.round(py)];
     };
     const findNode = pathValue => {
       if (!Array.isArray(pathValue) || pathValue.length > 32
@@ -345,8 +385,26 @@ export class AdbClient {
       args = action === "hold" ? ["input", "swipe", String(x), String(y), String(x), String(y), String(duration)]
         : ["input", "tap", String(x), String(y)];
     } else if (action === "swipe") {
-      const [x1, y1] = point(Number(payload.x1), Number(payload.y1));
-      const [x2, y2] = point(Number(payload.x2), Number(payload.y2));
+      let sx = Number(payload.x1), sy = Number(payload.y1), ex = Number(payload.x2), ey = Number(payload.y2);
+      const hasCoordinates = Number.isFinite(sx) && Number.isFinite(sy)
+        && Number.isFinite(ex) && Number.isFinite(ey);
+      if (!hasCoordinates) {
+        const direction = String(payload.direction || "").trim().toLowerCase();
+        const width = display.right - display.left;
+        const height = display.bottom - display.top;
+        const centerX = display.left + width / 2;
+        const centerY = display.top + height / 2;
+        sx = centerX; sy = centerY; ex = centerX; ey = centerY;
+        if (direction === "up") { sy = display.top + height * 0.75; ey = display.top + height * 0.25; }
+        else if (direction === "down") { sy = display.top + height * 0.25; ey = display.top + height * 0.75; }
+        else if (direction === "left") { sx = display.left + width * 0.8; ex = display.left + width * 0.2; }
+        else if (direction === "right") { sx = display.left + width * 0.2; ex = display.left + width * 0.8; }
+        else {
+          throw new PhoneControlError("INVALID_ACTION", "ADB fallback swipe requires x1/y1/x2/y2 or a direction of up, down, left or right");
+        }
+      }
+      const [x1, y1] = point(sx, sy);
+      const [x2, y2] = point(ex, ey);
       args = ["input", "swipe", String(x1), String(y1), String(x2), String(y2), String(duration)];
     } else if (action === "scroll_forward" || action === "scroll_backward") {
       const node = findNode(payload.path);
@@ -420,10 +478,15 @@ export class AdbClient {
     let screenshot = null;
     let hierarchy = null;
     try {
-      // Capture sequentially so a hierarchy failure cannot orphan a screenshot
-      // buffer that Promise.all has already resolved but never assigned here.
-      screenshot = await this.captureScreenshot(device.serial);
-      hierarchy = await this.captureUiHierarchy(device.serial);
+      // Capture the screenshot and hierarchy in parallel to cut a full ADB round trip.
+      // Assign each buffer as soon as it resolves so finally always zeroes it, even
+      // when the other capture fails.
+      const [shotResult, treeResult] = await Promise.allSettled([
+        this.captureScreenshot(device.serial).then(buffer => { screenshot = buffer; return buffer; }),
+        this.captureUiHierarchy(device.serial).then(xml => { hierarchy = xml; return xml; })
+      ]);
+      if (shotResult.status === "rejected") throw shotResult.reason;
+      if (treeResult.status === "rejected") throw treeResult.reason;
       const observation = {
         device,
         capturedAt: new Date().toISOString(),

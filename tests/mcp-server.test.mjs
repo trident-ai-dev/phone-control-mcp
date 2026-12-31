@@ -65,7 +65,7 @@ test("MCP initializes and exposes ADB plus Trident hybrid tools", async () => {
   assert.equal(responses.length, 4);
   const byId = id => responses.find(response => response.id === id);
   assert.equal(byId(1).result.serverInfo.name, "phone-control-mcp");
-  assert.equal(byId(1).result.serverInfo.version, "1.0.2");
+  assert.equal(byId(1).result.serverInfo.version, "1.2.0");
 
   const actionSchema = byId(2).result.tools.find(tool => tool.name === "phone_ui_action").inputSchema;
   assert.equal(actionSchema.properties.serial.type, "string",
@@ -96,7 +96,7 @@ test("MCP initializes and exposes ADB plus Trident hybrid tools", async () => {
   ]);
 
   const health = JSON.parse(byId(3).result.content[0].text);
-  assert.equal(health.version, "1.0.2");
+  assert.equal(health.version, "1.2.0");
   assert.equal(health.adb.devices[0].serial, "MOCKSERIAL");
   assert.equal(health.trident.available, false);
   assert.equal(health.vision.configured, false);

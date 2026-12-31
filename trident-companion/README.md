@@ -1,11 +1,11 @@
-# Trident Android 3.1.0
+# Trident Android 3.2.0
 
 Package: dev.trident.adbsmart
-Version: 3.1.0 (versionCode 310)
+Version: 3.2.0 (versionCode 320)
 Minimum Android: API 29 (Accessibility screenshots/paired observations require API 30+; API 29 uses the PCM ADB screenshot fallback)
 Target/compile SDK: API 36
 
-Trident is the native Android I/O companion for Phone Control MCP 1.1.0. PCM runs in Termux and calls the selected vision provider; model credentials are configured through PCM, not embedded in the APK.
+Trident is the native Android I/O companion for Phone Control MCP 1.2.0. PCM runs in Termux and calls the selected vision provider; model credentials are configured through PCM, not embedded in the APK.
 
 ## Android services
 
@@ -49,4 +49,4 @@ Accessibility events retain only type, package, class, window ID, sequence and t
     bash scripts/build.sh
     bash scripts/install.sh
 
-The APK is written to dist/TridentAdbSmart-3.1.0.apk. Enable Trident's Accessibility service in Android Settings after installation.
+The APK is written to dist/TridentAdbSmart-3.2.0.apk. Enable Trident's Accessibility service in Android Settings after installation.

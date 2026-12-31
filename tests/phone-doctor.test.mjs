@@ -49,8 +49,8 @@ test("doctor reports runtime bridge readiness without requiring an on-device mod
     assert.equal(report.ready, true);
     assert.equal(report.status, "PHONE_CONTROL_READY");
     assert.equal(report.autonomousAgentReady, false);
-    assert.equal(report.version, "1.0.2");
-    assert.equal(report.tridentVersion, "3.0.3");
+    assert.equal(report.version, "1.2.0");
+    assert.equal(report.tridentVersion, "3.2.0");
   } finally {
     await new Promise(resolve => bridge.close(resolve));
   }

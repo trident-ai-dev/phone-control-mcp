@@ -1,6 +1,6 @@
-# PCM 1.1.0 Goal Agent Architecture
+# PCM 1.2.0 Goal Agent Architecture
 
-Status: PCM 1.1.0 / Trident 3.1.0
+Status: PCM 1.2.0 / Trident 3.2.0
 
 ## Runtime ownership
 

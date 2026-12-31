@@ -247,3 +247,64 @@ test("ADB fallback refuses to scroll an invisible or disabled scroll container",
   );
   assert.equal(calls, 0);
 });
+
+test("getDeviceProperties reads all properties in one shell round trip", async () => {
+  const calls = [];
+  const runner = async (_file, args) => {
+    calls.push(args);
+    return {
+      stdout: Buffer.from("[ro.product.manufacturer]: [Google]\n[ro.product.model]: [Pixel 9]\n[ro.build.version.sdk]: [36]\n[unrelated.prop]: [ignored]\n"),
+      stderr: "", code: 0
+    };
+  };
+  const props = await new AdbClient({ runner }).getDeviceProperties("SERIAL");
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], ["-s", "SERIAL", "shell", "getprop"]);
+  assert.equal(props["ro.product.manufacturer"], "Google");
+  assert.equal(props["ro.product.model"], "Pixel 9");
+  assert.equal(props["ro.build.version.sdk"], "36");
+  assert.equal(props["ro.hardware"], null);
+  assert.equal("unrelated.prop" in props, false);
+});
+
+test("performUiAutomatorAction maps normalized_1000 taps into display pixels", async () => {
+  const calls = [];
+  const client = new AdbClient({ runner: async (_file, args) => { calls.push(args); return { stdout: Buffer.alloc(0), stderr: "", code: 0 }; } });
+  const tree = { displayBounds: { left: 0, top: 0, right: 1080, bottom: 2400 }, nodes: [] };
+  await client.performUiAutomatorAction("SERIAL", { action: "tap", coordinateSpace: "normalized_1000", x: 500, y: 250 }, tree);
+  assert.deepEqual(calls[0], ["-s", "SERIAL", "shell", "input", "tap", "540", "600"]);
+});
+
+test("performUiAutomatorAction resolves direction-only swipes against the display", async () => {
+  const calls = [];
+  const client = new AdbClient({ runner: async (_file, args) => { calls.push(args); return { stdout: Buffer.alloc(0), stderr: "", code: 0 }; } });
+  const tree = { displayBounds: { left: 0, top: 0, right: 1000, bottom: 2000 }, nodes: [] };
+  await client.performUiAutomatorAction("SERIAL", { action: "swipe", direction: "up", durationMs: 300 }, tree);
+  assert.deepEqual(calls[0], ["-s", "SERIAL", "shell", "input", "swipe", "500", "1500", "500", "500", "300"]);
+  await assert.rejects(
+    client.performUiAutomatorAction("SERIAL", { action: "swipe", direction: "sideways" }, tree),
+    error => error instanceof PhoneControlError && error.code === "INVALID_ACTION"
+  );
+});
+
+test("withObservation starts screenshot and hierarchy capture concurrently", async () => {
+  let started = 0;
+  let releaseScreenshot;
+  let releaseHierarchy;
+  const screenshotGate = new Promise(resolve => { releaseScreenshot = resolve; });
+  const hierarchyGate = new Promise(resolve => { releaseHierarchy = resolve; });
+  const runner = async (_file, args) => {
+    if (args[0] === "devices") return { stdout: Buffer.from("List of devices attached\nSERIAL device model:test\n"), stderr: "", code: 0 };
+    if (args.includes("screencap")) { started++; await screenshotGate; return { stdout: Buffer.from(png), stderr: "", code: 0 }; }
+    if (args.includes("uiautomator")) { started++; await hierarchyGate; return { stdout: Buffer.from("dumped"), stderr: "", code: 0 }; }
+    if (args.includes("cat")) return { stdout: Buffer.from('<hierarchy><node text="Home" bounds="[0,0][10,10]" /></hierarchy>'), stderr: "", code: 0 };
+    return { stdout: Buffer.alloc(0), stderr: "", code: 0 };
+  };
+  const client = new AdbClient({ runner });
+  const pending = client.withObservation(async observation => observation.elements[0].text);
+  for (let i = 0; i < 50 && started < 2; i++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(started, 2, "both captures must be in flight before either finishes");
+  releaseScreenshot();
+  releaseHierarchy();
+  assert.equal(await pending, "Home");
+});

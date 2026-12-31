@@ -1,4 +1,4 @@
-# PCM 1.1.0 / Trident 3.1.0 Architecture
+# PCM 1.2.0 / Trident 3.2.0 Architecture
 
 Phone Control MCP is the continuous autonomous task runtime in Termux. Trident is the native Android observation/action companion. The selected remote vision provider powers screen understanding, planning and independent semantic completion auditing; Codex OAuth remains an available provider.
 

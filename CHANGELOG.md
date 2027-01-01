@@ -16,7 +16,7 @@
 - Fix: screen snapshots now share the UI action queue, so a snapshot no longer runs in the middle of an action.
 - Speed: goal task checkpoints write atomically without an fsync per save, removing a disk flush from every goal step.
 - Free, open-source alternative positioning for SkyDive-style phone-control agents added to the README.
-- Rebuilt and signed the Trident 3.2.0 APK and published it in `releases/`.
+- Rebuilt and signed the Trident 3.2.0 APK and published it in `releases/` and as the GitHub Release `v1.2.0` asset.
 
 ## 1.1.0 — 2026-12-24 / Trident 3.1.0
 

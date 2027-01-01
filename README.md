@@ -8,7 +8,9 @@ Phone Control MCP is a free, open-source alternative for autonomous Android phon
 
 ## Download Trident
 
-**[Download the latest Trident APK (3.2.0)](releases/TridentAdbSmart-3.2.0.apk)**. It includes the 3.1.0 setup UI plus the 3.2.0 speed and bug fixes. If an older Trident build is installed with a different signing key, uninstall it first.
+**[Download the latest Trident APK (3.2.0)](https://github.com/trident-ai-dev/phone-control-mcp/releases/download/v1.2.0/TridentAdbSmart-3.2.0.apk)**. It is also stored in the repository at [releases/TridentAdbSmart-3.2.0.apk](releases/TridentAdbSmart-3.2.0.apk). The APK includes the 3.1.0 setup UI plus the 3.2.0 speed and bug fixes. If an older Trident build is installed with a different signing key, uninstall it first.
+
+All releases are listed on the [GitHub Releases page](https://github.com/trident-ai-dev/phone-control-mcp/releases).
 
 The APK is a public, token-free distribution build. It does not contain your ChatGPT OAuth session, API keys, Termux control token, or Android signing private key. The installer generates a unique control token for each device and stores it separately in Termux and Trident's private app preferences.
 
